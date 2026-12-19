@@ -112,6 +112,10 @@ public:
     * @brief Updates only the binding at the resolver-specified scope distance.
      */
     void assignAt(int distance, const lexer::Token& name, const Value& value);
+    /**
+     * @brief Releases stored bindings and parent link to break closure reference cycles.
+     */
+    void clear();
 
 private:
     /**

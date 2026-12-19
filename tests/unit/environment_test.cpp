@@ -28,3 +28,27 @@ TEST(EnvironmentTest, AssignAtAndGetAtAcrossNestedScopes) {
     ASSERT_TRUE(std::holds_alternative<double>(viaDistance));
     EXPECT_EQ(std::get<double>(viaDistance), 42.0);
 }
+
+TEST(EnvironmentTest, ThrowsOnUndefinedAndInvalidDistance) {
+    auto root = std::make_shared<interpreter::Environment>();
+    lexer::Token missing(lexer::TokenType::IDENTIFIER, "missing", "", 3);
+
+    EXPECT_THROW(root->get(missing), interpreter::RuntimeError);
+    EXPECT_THROW(root->assign(missing, 1.0), interpreter::RuntimeError);
+    EXPECT_THROW(root->getAt(1, missing), interpreter::RuntimeError);
+    EXPECT_THROW(root->assignAt(1, missing, 1.0), interpreter::RuntimeError);
+}
+
+TEST(EnvironmentTest, ClearReleasesBindingsAndParentLink) {
+    auto parent = std::make_shared<interpreter::Environment>();
+    parent->define("x", 10.0);
+    auto child = std::make_shared<interpreter::Environment>(parent);
+    child->define("y", 20.0);
+
+    child->clear();
+
+    lexer::Token x(lexer::TokenType::IDENTIFIER, "x", "", 1);
+    lexer::Token y(lexer::TokenType::IDENTIFIER, "y", "", 1);
+    EXPECT_THROW(child->get(x), interpreter::RuntimeError);
+    EXPECT_THROW(child->get(y), interpreter::RuntimeError);
+}

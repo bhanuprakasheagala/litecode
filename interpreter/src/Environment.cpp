@@ -100,6 +100,14 @@ void Environment::assignAt(int distance, const lexer::Token& name, const Value& 
 }
 
 /**
+ * @brief Clears stored bindings and drops the enclosing scope link.
+ */
+void Environment::clear() {
+    values.clear();
+    enclosing.reset();
+}
+
+/**
  * @brief Returns ancestor environment `distance` hops out.
  */
 std::shared_ptr<Environment> Environment::ancestor(int distance, const lexer::Token* token) const {
