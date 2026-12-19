@@ -1,8 +1,11 @@
 #ifndef HOST_CONFIG_HPP
 #define HOST_CONFIG_HPP
 
+#include <cctype>
+#include <cerrno>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -18,12 +21,12 @@ namespace litecode {
 struct CliOptions {
     bool dumpTokens = false;
     bool dumpAst = false;
-    /** Parsed by the CLI; current diagnostic selection reads the environment directly. */
     bool structuredDiagnostics = false;
+    bool structuredDiagnosticsSet = false;
     bool useBytecode = false;
     size_t replAutoResetEvery = 0;
-    /** Parsed by the CLI; current REPL batch limit is read from the environment directly. */
     size_t replMaxBatches = 32;
+    bool replMaxBatchesSet = false;
     std::string scriptPath;
     bool showHelp = false;
     bool showVersion = false;
@@ -45,24 +48,24 @@ inline std::string trimOptionValue(const std::string& value) {
 }
 
 /**
- * @brief Parses a complete decimal option value into the supplied size type.
- * @return False for empty, non-decimal, or trailing-junk input; otherwise stores a cast result.
- *
- * This helper does not impose a policy-specific upper bound or check whether the
- * parsed unsigned-long-long value fits in `size_t` before casting. On failure,
- * `out` is left unchanged.
+ * @brief Parses a complete non-negative decimal option value into `size_t`.
+ * @return False for empty, signed, non-decimal, trailing-junk, or overflowing input.
  */
 inline bool parseOptionSizeValue(const std::string& value, size_t& out) {
-    if (value.empty()) {
-        return false;
-    }
     std::string trimmed = trimOptionValue(value);
     if (trimmed.empty()) {
         return false;
     }
+    for (unsigned char ch : trimmed) {
+        if (!std::isdigit(ch)) {
+            return false;
+        }
+    }
+    errno = 0;
     char* end = nullptr;
     unsigned long long parsed = std::strtoull(trimmed.c_str(), &end, 10);
-    if (end == trimmed.c_str() || *end != '\0') {
+    if (errno == ERANGE || end == trimmed.c_str() || *end != '\0' ||
+        parsed > static_cast<unsigned long long>(std::numeric_limits<size_t>::max())) {
         return false;
     }
     out = static_cast<size_t>(parsed);
@@ -108,10 +111,12 @@ inline CliOptions parseCliArguments(int argc, char** argv) {
         }
         if (arg == "--diagnostics=structured") {
             options.structuredDiagnostics = true;
+            options.structuredDiagnosticsSet = true;
             continue;
         }
         if (arg == "--diagnostics=legacy") {
             options.structuredDiagnostics = false;
+            options.structuredDiagnosticsSet = true;
             continue;
         }
         if (arg.rfind("--repl-auto-reset=", 0) == 0) {
@@ -134,6 +139,7 @@ inline CliOptions parseCliArguments(int argc, char** argv) {
                 return options;
             }
             options.replMaxBatches = parsed;
+            options.replMaxBatchesSet = true;
             continue;
         }
         if (arg.rfind("--", 0) == 0) {
@@ -168,18 +174,44 @@ enum class DiagnosticStage {
 };
 
 /**
- * @brief Reads the diagnostic-format switch from `LITECODE_STRUCTURED_DIAGNOSTICS`.
+ * @brief Reads a boolean environment toggle.
  *
- * Missing, empty, or exactly `0` selects legacy output; any other nonempty value
- * enables structured diagnostics. This is environment-driven rather than taken
- * from the parsed CLI flag in the current runtime path.
+ * Unset, empty, or exactly `"0"` returns false; any other nonempty value returns true.
  */
-inline bool structuredDiagnosticsEnabled() {
-    const char* env = std::getenv("LITECODE_STRUCTURED_DIAGNOSTICS");
+inline bool envFlagEnabled(const char* envVarName) {
+    if (envVarName == nullptr) {
+        return false;
+    }
+    const char* env = std::getenv(envVarName);
     if (env == nullptr || std::string(env).empty()) {
         return false;
     }
     return std::string(env) != "0";
+}
+
+inline std::optional<bool>& structuredDiagnosticsOverrideStorage() {
+    static std::optional<bool> overrideValue = std::nullopt;
+    return overrideValue;
+}
+
+/**
+ * @brief Sets or clears the CLI override for structured diagnostic formatting.
+ */
+inline void setStructuredDiagnosticsOverride(std::optional<bool> overrideValue) {
+    structuredDiagnosticsOverrideStorage() = overrideValue;
+}
+
+/**
+ * @brief Returns whether structured diagnostics are enabled.
+ *
+ * An explicit CLI override takes precedence over `LITECODE_STRUCTURED_DIAGNOSTICS`.
+ */
+inline bool structuredDiagnosticsEnabled() {
+    const auto& overrideValue = structuredDiagnosticsOverrideStorage();
+    if (overrideValue.has_value()) {
+        return *overrideValue;
+    }
+    return envFlagEnabled("LITECODE_STRUCTURED_DIAGNOSTICS");
 }
 
 /** @brief Formats one diagnostic in the shared structured representation. */
@@ -205,11 +237,8 @@ inline std::string formatDiagnostic(DiagnosticStage stage,
 /**
  * @brief Reads a positive decimal environment setting with default and upper-bound policy.
  *
- * Missing/empty values and parsed zero use `defaultValue`; values above the bound
- * clamp to `upperBound`. `strtoull` is called without an end pointer, so trailing
- * nonnumeric text is not rejected by this implementation. A leading minus sign
- * is accepted by `strtoull` as a large unsigned value and will normally clamp to
- * the supplied upper bound.
+ * Missing, empty, invalid (signed, non-numeric, trailing junk, overflowing), or zero
+ * values return `defaultValue`; values above `upperBound` clamp to `upperBound`.
  */
 inline size_t parsePositiveSizeEnv(const char* envVarName,
                                   size_t defaultValue,
@@ -219,22 +248,18 @@ inline size_t parsePositiveSizeEnv(const char* envVarName,
     }
 
     const char* raw = std::getenv(envVarName);
-    if (raw == nullptr || std::string(raw).empty()) {
+    if (raw == nullptr) {
         return defaultValue;
     }
 
-    try {
-        unsigned long long parsed = std::strtoull(raw, nullptr, 10);
-        if (parsed == 0ULL) {
-            return defaultValue;
-        }
-        if (parsed > static_cast<unsigned long long>(upperBound)) {
-            return upperBound;
-        }
-        return static_cast<size_t>(parsed);
-    } catch (...) {
+    size_t parsed = 0;
+    if (!parseOptionSizeValue(raw, parsed) || parsed == 0) {
         return defaultValue;
     }
+    if (parsed > upperBound) {
+        return upperBound;
+    }
+    return parsed;
 }
 
 /** @brief Returns the help text shared by the REPL `.help` command. */
