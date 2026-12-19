@@ -49,6 +49,12 @@ add_library(litecode_core
     ${BYTECODE_SOURCES}
 )
 
+if(MSVC)
+    target_compile_options(litecode_core PRIVATE /W4)
+else()
+    target_compile_options(litecode_core PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 # -----------------------------
 # Include paths
 # -----------------------------
@@ -67,6 +73,11 @@ add_executable(litecode
     ${MAIN_SOURCES}
 )
 target_link_libraries(litecode PRIVATE litecode_core)
+if(MSVC)
+    target_compile_options(litecode PRIVATE /W4)
+else()
+    target_compile_options(litecode PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 
 if(BUILD_TESTING)
     file(GLOB TEST_CASE_DIRS RELATIVE "${CMAKE_SOURCE_DIR}" CONFIGURE_DEPENDS "tests/cases/*")
