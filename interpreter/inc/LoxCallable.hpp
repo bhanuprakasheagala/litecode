@@ -65,7 +65,8 @@ public:
     /**
     * @brief Captures a method receiver in a child closure frame and returns a bound callable.
      */
-    std::shared_ptr<LoxFunction> bind(const std::shared_ptr<class LoxInstance>& instance) const;
+    std::shared_ptr<LoxFunction> bind(Interpreter& interpreter,
+                                      const std::shared_ptr<class LoxInstance>& instance) const;
 
 private:
     const parser::FunctionStmt* declaration;
@@ -113,7 +114,7 @@ public:
     /**
     * @brief Reads an own field first, otherwise returns a method bound to this instance.
      */
-    Value get(const lexer::Token& name);
+    Value get(const lexer::Token& name, Interpreter& interpreter);
     /**
      * @brief Writes/creates field on this instance.
      */

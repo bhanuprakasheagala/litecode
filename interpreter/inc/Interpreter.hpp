@@ -45,6 +45,11 @@ public:
      * @brief Creates interpreter with fresh global environment and native functions.
      */
     Interpreter();
+    ~Interpreter();
+    Interpreter(const Interpreter&) = delete;
+    Interpreter& operator=(const Interpreter&) = delete;
+    Interpreter(Interpreter&&) noexcept = default;
+    Interpreter& operator=(Interpreter&& other) noexcept;
 
     /**
     * @brief Executes a full program or REPL batch and records runtime failure state.
@@ -66,6 +71,22 @@ public:
      */
     void clearResolutionCache();
     /**
+     * @brief Starts tracking expression resolutions for a single batch.
+     */
+    void beginBatchResolution();
+    /**
+     * @brief Removes resolution entries recorded since `beginBatchResolution()`.
+     */
+    void rollbackLastResolution();
+    /**
+     * @brief Creates and tracks a child lexical environment for cycle cleanup on teardown.
+     */
+    std::shared_ptr<Environment> createEnvironment(std::shared_ptr<Environment> enclosing);
+    /**
+     * @brief Clears tracked environments and resolver metadata to break reference cycles.
+     */
+    void resetState();
+    /**
     * @brief Executes statements under a temporary lexical environment.
     *
     * The previous environment is restored both after normal completion and when
@@ -82,7 +103,11 @@ private:
     std::shared_ptr<Environment> globals;
     std::shared_ptr<Environment> environment;
     std::unordered_map<const parser::Expr*, int> locals;
+    std::vector<const parser::Expr*> lastResolved;
+    std::vector<std::weak_ptr<Environment>> trackedEnvironments;
     bool hadError;
+
+    void trackEnvironment(const std::shared_ptr<Environment>& env);
 
     /// @name Statement/expression execution internals
     /// @{
@@ -103,7 +128,7 @@ private:
     /// @{
     /** @brief Applies Lox truthiness: only nil and false are false. */
     bool isTruthy(const Value& value) const;
-    /** @brief Compares supported scalar values; callable and instance identity equality is not implemented. */
+    /** @brief Compares scalar values by value and callables/instances by identity. */
     bool isEqual(const Value& left, const Value& right) const;
     /** @brief Formats nil, booleans, values, and runtime objects for user-visible output. */
     std::string stringify(const Value& value) const;

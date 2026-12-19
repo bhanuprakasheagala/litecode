@@ -1,6 +1,7 @@
 #include "Interpreter.hpp"
 #include "HostConfig.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <iomanip>
@@ -43,7 +44,63 @@ public:
 
 Interpreter::Interpreter()
     : globals(std::make_shared<Environment>()), environment(globals), hadError(false) {
+    trackEnvironment(globals);
     globals->define("clock", std::make_shared<ClockCallable>());
+}
+
+Interpreter::~Interpreter() {
+    resetState();
+}
+
+Interpreter& Interpreter::operator=(Interpreter&& other) noexcept {
+    if (this != &other) {
+        resetState();
+        globals = std::move(other.globals);
+        environment = std::move(other.environment);
+        locals = std::move(other.locals);
+        lastResolved = std::move(other.lastResolved);
+        trackedEnvironments = std::move(other.trackedEnvironments);
+        hadError = other.hadError;
+        other.hadError = false;
+    }
+    return *this;
+}
+
+void Interpreter::trackEnvironment(const std::shared_ptr<Environment>& env) {
+    if (!env) {
+        return;
+    }
+    if (trackedEnvironments.size() >= 1024) {
+        trackedEnvironments.erase(
+            std::remove_if(trackedEnvironments.begin(),
+                           trackedEnvironments.end(),
+                           [](const std::weak_ptr<Environment>& weak) { return weak.expired(); }),
+            trackedEnvironments.end());
+    }
+    trackedEnvironments.push_back(env);
+}
+
+std::shared_ptr<Environment> Interpreter::createEnvironment(std::shared_ptr<Environment> enclosing) {
+    auto env = std::make_shared<Environment>(std::move(enclosing));
+    trackEnvironment(env);
+    return env;
+}
+
+void Interpreter::resetState() {
+    for (auto& weakEnv : trackedEnvironments) {
+        if (auto env = weakEnv.lock()) {
+            env->clear();
+        }
+    }
+    trackedEnvironments.clear();
+    if (globals) {
+        globals->clear();
+    }
+    if (environment) {
+        environment->clear();
+    }
+    locals.clear();
+    lastResolved.clear();
 }
 
 /**
@@ -54,6 +111,18 @@ Interpreter::Interpreter()
  */
 void Interpreter::clearResolutionCache() {
     locals.clear();
+    lastResolved.clear();
+}
+
+void Interpreter::beginBatchResolution() {
+    lastResolved.clear();
+}
+
+void Interpreter::rollbackLastResolution() {
+    for (const parser::Expr* expr : lastResolved) {
+        locals.erase(expr);
+    }
+    lastResolved.clear();
 }
 
 /**
@@ -61,6 +130,7 @@ void Interpreter::clearResolutionCache() {
  */
 void Interpreter::resolve(const parser::Expr* expr, int depth) {
     locals[expr] = depth;
+    lastResolved.push_back(expr);
 }
 
 /**
@@ -115,7 +185,7 @@ void Interpreter::execute(const parser::Stmt& stmt) {
     }
 
     if (auto blockStmt = dynamic_cast<const parser::BlockStmt*>(&stmt)) {
-        executeBlock(blockStmt->statements, std::make_shared<Environment>(environment));
+        executeBlock(blockStmt->statements, createEnvironment(environment));
         return;
     }
 
@@ -152,14 +222,16 @@ void Interpreter::execute(const parser::Stmt& stmt) {
     if (auto classStmt = dynamic_cast<const parser::ClassStmt*>(&stmt)) {
         std::shared_ptr<LoxClass> superclass = nullptr;
         if (classStmt->superclass) {
+            auto* superVar = dynamic_cast<const parser::Variable*>(classStmt->superclass.get());
+            const lexer::Token& errorToken = superVar ? superVar->name : classStmt->name;
             Value superValue = evaluate(*classStmt->superclass);
             if (!std::holds_alternative<std::shared_ptr<LoxCallable>>(superValue)) {
-                throw RuntimeError(classStmt->name, "Superclass must be a class.");
+                throw RuntimeError(errorToken, "Superclass must be a class.");
             }
             auto callable = std::get<std::shared_ptr<LoxCallable>>(superValue);
             superclass = std::dynamic_pointer_cast<LoxClass>(callable);
             if (!superclass) {
-                throw RuntimeError(classStmt->name, "Superclass must be a class.");
+                throw RuntimeError(errorToken, "Superclass must be a class.");
             }
         }
 
@@ -167,7 +239,7 @@ void Interpreter::execute(const parser::Stmt& stmt) {
 
         std::shared_ptr<Environment> previousEnvironment = environment;
         if (superclass) {
-            environment = std::make_shared<Environment>(environment);
+            environment = createEnvironment(environment);
             environment->define("super", superclass);
         }
 
@@ -336,7 +408,7 @@ Value Interpreter::evaluate(const parser::Expr& expr) {
     if (auto get = dynamic_cast<const parser::Get*>(&expr)) {
         Value object = evaluate(*get->object);
         if (std::holds_alternative<std::shared_ptr<LoxInstance>>(object)) {
-            return std::get<std::shared_ptr<LoxInstance>>(object)->get(get->name);
+            return std::get<std::shared_ptr<LoxInstance>>(object)->get(get->name, *this);
         }
         throw RuntimeError(get->name, "Only instances have properties.");
     }
@@ -388,7 +460,7 @@ Value Interpreter::evaluate(const parser::Expr& expr) {
                                "Undefined property '" + superExpr->method.getLexeme() + "'.");
         }
 
-        return method->bind(object);
+        return method->bind(*this, object);
     }
 
     return nullptr;
@@ -418,9 +490,7 @@ bool Interpreter::isTruthy(const Value& value) const {
 }
 
 /**
- * @brief Compares nil, booleans, numbers, and strings using scalar value equality.
- *
- * Function and instance equality is not implemented by this tree-walk runtime.
+ * @brief Compares scalar values by value and callables/instances by pointer identity.
  */
 bool Interpreter::isEqual(const Value& left, const Value& right) const {
     if (left.index() != right.index()) return false;
@@ -428,14 +498,26 @@ bool Interpreter::isEqual(const Value& left, const Value& right) const {
     if (std::holds_alternative<std::nullptr_t>(left)) return true;
     if (std::holds_alternative<bool>(left)) return std::get<bool>(left) == std::get<bool>(right);
     if (std::holds_alternative<double>(left)) return std::get<double>(left) == std::get<double>(right);
-    return std::get<std::string>(left) == std::get<std::string>(right);
+    if (std::holds_alternative<std::string>(left)) {
+        return std::get<std::string>(left) == std::get<std::string>(right);
+    }
+    if (std::holds_alternative<std::shared_ptr<LoxCallable>>(left)) {
+        return std::get<std::shared_ptr<LoxCallable>>(left) ==
+               std::get<std::shared_ptr<LoxCallable>>(right);
+    }
+    if (std::holds_alternative<std::shared_ptr<LoxInstance>>(left)) {
+        return std::get<std::shared_ptr<LoxInstance>>(left) ==
+               std::get<std::shared_ptr<LoxInstance>>(right);
+    }
+    return false;
 }
 
 /**
  * @brief Formats runtime values for `print` and callable/object display.
  *
- * Numeric output uses up to 15 significant digits and removes trailing fractional
- * zeroes so integral values do not print with a redundant decimal suffix.
+ * Numeric output uses up to 15 significant digits. Trailing zeroes and a lone
+ * decimal point are trimmed only from the mantissa (never from the exponent of
+ * scientific-notation values such as `1.2e+20` or `1.2e-10`).
  */
 std::string Interpreter::stringify(const Value& value) const {
     if (std::holds_alternative<std::nullptr_t>(value)) return "nil";
@@ -444,11 +526,17 @@ std::string Interpreter::stringify(const Value& value) const {
         std::ostringstream out;
         out << std::setprecision(15) << std::get<double>(value);
         std::string text = out.str();
-        if (text.find('.') != std::string::npos) {
-            while (!text.empty() && text.back() == '0') text.pop_back();
-            if (!text.empty() && text.back() == '.') text.pop_back();
+
+        // Split off any scientific-notation exponent before trimming zeroes so
+        // values like "1.2e+20" are not corrupted into "1.2e+2".
+        const std::size_t expPos = text.find_first_of("eE");
+        std::string mantissa = (expPos == std::string::npos) ? text : text.substr(0, expPos);
+        const std::string exponent = (expPos == std::string::npos) ? "" : text.substr(expPos);
+        if (mantissa.find('.') != std::string::npos) {
+            while (!mantissa.empty() && mantissa.back() == '0') mantissa.pop_back();
+            if (!mantissa.empty() && mantissa.back() == '.') mantissa.pop_back();
         }
-        return text;
+        return mantissa + exponent;
     }
     if (std::holds_alternative<std::shared_ptr<LoxCallable>>(value)) {
         return std::get<std::shared_ptr<LoxCallable>>(value)->toString();

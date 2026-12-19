@@ -36,7 +36,7 @@ int LoxFunction::arity() const {
  * return the bound instance instead of an arbitrary value.
  */
 Value LoxFunction::call(Interpreter& interpreter, const std::vector<Value>& arguments) {
-    auto environment = std::make_shared<Environment>(closure);
+    auto environment = interpreter.createEnvironment(closure);
     for (size_t i = 0; i < declaration->params.size(); ++i) {
         environment->define(declaration->params[i].getLexeme(), arguments[i]);
     }
@@ -66,8 +66,10 @@ std::string LoxFunction::toString() const {
 /**
  * @brief Binds `this` receiver for method call.
  */
-std::shared_ptr<LoxFunction> LoxFunction::bind(const std::shared_ptr<LoxInstance>& instance) const {
-    auto environment = std::make_shared<Environment>(closure);
+std::shared_ptr<LoxFunction> LoxFunction::bind(
+    Interpreter& interpreter,
+    const std::shared_ptr<LoxInstance>& instance) const {
+    auto environment = interpreter.createEnvironment(closure);
     environment->define("this", instance);
     return std::make_shared<LoxFunction>(declaration, environment, isInitializer);
 }
@@ -96,7 +98,7 @@ Value LoxClass::call(Interpreter& interpreter, const std::vector<Value>& argumen
     auto instance = std::make_shared<LoxInstance>(shared_from_this());
     auto initializer = findMethod("init");
     if (initializer) {
-        initializer->bind(instance)->call(interpreter, arguments);
+        initializer->bind(interpreter, instance)->call(interpreter, arguments);
     }
     return instance;
 }
@@ -126,7 +128,7 @@ LoxInstance::LoxInstance(std::shared_ptr<LoxClass> klass) : klass(std::move(klas
 /**
  * @brief Gets instance field or bound method.
  */
-Value LoxInstance::get(const lexer::Token& name) {
+Value LoxInstance::get(const lexer::Token& name, Interpreter& interpreter) {
     auto field = fields.find(name.getLexeme());
     if (field != fields.end()) {
         return field->second;
@@ -134,7 +136,7 @@ Value LoxInstance::get(const lexer::Token& name) {
 
     auto method = klass->findMethod(name.getLexeme());
     if (method) {
-        return method->bind(shared_from_this());
+        return method->bind(interpreter, shared_from_this());
     }
 
     throw RuntimeError(name, "Undefined property '" + name.getLexeme() + "'.");
