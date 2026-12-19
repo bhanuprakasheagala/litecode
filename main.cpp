@@ -34,8 +34,14 @@ namespace lexer {
             /**
              * @brief Constructs driver with process arguments.
              */
-            litecode(int argc, char* argv[]) : argc(argc), argv(argv), replBatchLimit(replMaxBatches()) {
+            litecode(int argc, char* argv[]) : replBatchLimit(32) {
                 options = ::litecode::parseCliArguments(argc, argv);
+                if (options.structuredDiagnosticsSet) {
+                    ::litecode::setStructuredDiagnosticsOverride(options.structuredDiagnostics);
+                } else {
+                    ::litecode::setStructuredDiagnosticsOverride(std::nullopt);
+                }
+                replBatchLimit = resolveReplMaxBatches(options);
                 if (options.showHelp) {
                     std::cout << ::litecode::usageText();
                 }
@@ -73,8 +79,6 @@ namespace lexer {
                 }
             }
         private:
-            int argc;
-            char** argv;
             ::litecode::CliOptions options;
             interpreter::Interpreter interpreter;
             std::vector<std::vector<parser::StmtPtr>> programBatches;
@@ -88,6 +92,7 @@ namespace lexer {
              * the old session without leaving callable objects pointing at dead ASTs.
              */
             void resetReplState(bool announce = true) {
+                interpreter.resetState();
                 interpreter = ::interpreter::Interpreter();
                 programBatches.clear();
                 if (announce) {
@@ -119,9 +124,43 @@ namespace lexer {
              * declaration pointers within the active session.
              * @return Maximum number of kept program batches.
              */
-            static size_t replMaxBatches() {
-                size_t envValue = ::litecode::parsePositiveSizeEnv("LITECODE_REPL_MAX_BATCHES", 32, 256);
-                return envValue;
+            static size_t resolveReplMaxBatches(const ::litecode::CliOptions& opts) {
+                if (opts.replMaxBatchesSet && opts.replMaxBatches > 0) {
+                    return opts.replMaxBatches > 256 ? 256 : opts.replMaxBatches;
+                }
+                return ::litecode::parsePositiveSizeEnv("LITECODE_REPL_MAX_BATCHES", 32, 256);
+            }
+
+            static bool stmtContainsDeclaration(const parser::Stmt& stmt) {
+                if (dynamic_cast<const parser::FunctionStmt*>(&stmt) != nullptr ||
+                    dynamic_cast<const parser::ClassStmt*>(&stmt) != nullptr) {
+                    return true;
+                }
+                if (auto block = dynamic_cast<const parser::BlockStmt*>(&stmt)) {
+                    return batchContainsDeclarations(block->statements);
+                }
+                if (auto ifStmt = dynamic_cast<const parser::IfStmt*>(&stmt)) {
+                    if (ifStmt->thenBranch && stmtContainsDeclaration(*ifStmt->thenBranch)) {
+                        return true;
+                    }
+                    if (ifStmt->elseBranch && stmtContainsDeclaration(*ifStmt->elseBranch)) {
+                        return true;
+                    }
+                    return false;
+                }
+                if (auto whileStmt = dynamic_cast<const parser::WhileStmt*>(&stmt)) {
+                    return whileStmt->body && stmtContainsDeclaration(*whileStmt->body);
+                }
+                return false;
+            }
+
+            static bool batchContainsDeclarations(const std::vector<parser::StmtPtr>& statements) {
+                for (const auto& stmt : statements) {
+                    if (stmt && stmtContainsDeclaration(*stmt)) {
+                        return true;
+                    }
+                }
+                return false;
             }
 
             /** @brief Prints the command text shared with the REPL help formatter. */
@@ -137,6 +176,7 @@ namespace lexer {
              * resolve, and runtime failures use the script-error status.
              */
             void runFile(const std::string& path) {
+                std::string content;
                 try {
                     std::ifstream file(path, std::ios::binary);
                     if(!file.is_open()) {
@@ -145,16 +185,25 @@ namespace lexer {
                     }
                     std::stringstream buffer;
                     buffer << file.rdbuf();
-                    std::string content = buffer.str();
+                    if (file.bad()) {
+                        std::cerr << "Error: Failed reading file: " << path << std::endl;
+                        exit(66);
+                    }
+                    content = buffer.str();
+                }
+                catch(const std::exception& e) {
+                    std::cerr << "Error: " << e.what() << std::endl;
+                    exit(66);
+                }
 
-                    run(content, options.useBytecode);
-
+                try {
+                    run(content, options.useBytecode, false);
                     if(hadError)
                         exit(65);
                 }
                 catch(const std::exception& e) {
                     std::cerr << "Error: " << e.what() << std::endl;
-                    exit(66);
+                    exit(70);
                 }
             }
 
@@ -201,7 +250,7 @@ namespace lexer {
                             break;
                         }
 
-                        run(inputline, options.useBytecode);
+                        run(inputline, options.useBytecode, true);
                         if (!hadError) {
                             ++successfulRuns;
                             if (autoResetEvery > 0 && successfulRuns >= autoResetEvery) {
@@ -227,7 +276,7 @@ namespace lexer {
              * and executes immediately with a fresh VM, and currently bypasses the
              * resolver and the tree-walk batch-retention path.
              */
-            void run(const std::string& inputSource, bool vmMode = false) {
+            void run(const std::string& inputSource, bool vmMode = false, bool isRepl = false) {
                 ErrorReporter::reset();
 
                 // 1. Lexing
@@ -238,7 +287,7 @@ namespace lexer {
                     return;
                 }
 
-                const bool dumpTokens = options.dumpTokens || (std::getenv("LITECODE_DUMP_TOKENS") != nullptr && std::string(std::getenv("LITECODE_DUMP_TOKENS")) != "0");
+                const bool dumpTokens = options.dumpTokens || ::litecode::envFlagEnabled("LITECODE_DUMP_TOKENS");
                 if (dumpTokens) {
                     for (const auto& token : tokens) {
                         std::cout << token << std::endl;
@@ -253,6 +302,15 @@ namespace lexer {
                     return;
                 }
 
+                const bool dumpAst = options.dumpAst || ::litecode::envFlagEnabled("LITECODE_DUMP_AST");
+                if (dumpAst) {
+                    parser::AstPrinter printer;
+                    std::string output = printer.printProgram(statements);
+                    if (!output.empty()) {
+                        std::cout << output << std::endl;
+                    }
+                }
+
                 if (vmMode) {
                     // The VM is an alternate backend over the shared AST. It does
                     // not use the resolver or the persistent tree-walk interpreter;
@@ -260,47 +318,53 @@ namespace lexer {
                     // resolved intermediate representation and equivalent state model.
                     bytecode::Compiler compiler;
                     bytecode::Chunk chunk = compiler.compileProgram(statements);
+                    if (compiler.hadError()) {
+                        std::cerr << "Compile error: " << compiler.errorMessage() << '\n';
+                        hadError = true;
+                        return;
+                    }
                     std::ostringstream vmOut;
                     bytecode::VirtualMachine vm;
-                    bytecode::InterpretStatus status = vm.interpret(chunk, vmOut);
+                    bytecode::InterpretStatus status = vm.interpret(chunk, vmOut, std::cerr);
                     std::cout << vmOut.str();
                     hadError = status != bytecode::InterpretStatus::Ok;
                     return;
                 }
 
-                // Keep AST batches alive across REPL iterations so function/method
-                // declarations can safely retain pointers into statement trees.
-                // However, unbounded retention can cause long-session memory growth.
-                // Reset the session when the retention window is exceeded to keep the
-                // REPL safe while preserving the expected stateful semantics.
-                if (programBatches.size() >= replBatchLimit) {
-                    resetReplState(false);
-                    std::cout << "State reset (batch limit reached)." << std::endl;
-                }
-
-                programBatches.push_back(std::move(statements));
-                auto& currentBatch = programBatches.back();
-
-                const bool dumpAst = options.dumpAst || (std::getenv("LITECODE_DUMP_AST") != nullptr && std::string(std::getenv("LITECODE_DUMP_AST")) != "0");
-                if (dumpAst) {
-                    parser::AstPrinter printer;
-                    std::string output = printer.printProgram(currentBatch);
-                    if (!output.empty()) {
-                        std::cout << output << std::endl;
-                    }
-                }
+                // Only batches declaring functions/classes need long-lived AST retention
+                // in the REPL so non-owning declaration pointers stay valid.
+                const bool needsRetention = isRepl && batchContainsDeclarations(statements);
 
                 // 3. Resolution + interpretation
+                interpreter.beginBatchResolution();
                 resolver::Resolver resolver(interpreter);
-                resolver.resolve(currentBatch);
+                resolver.resolve(statements);
                 if (resolver.hadError()) {
+                    interpreter.rollbackLastResolution();
                     hadError = true;
                     return;
                 }
 
-                interpreter.interpret(currentBatch);
+                if (needsRetention && programBatches.size() >= replBatchLimit) {
+                    resetReplState(false);
+                    std::cout << "State reset (batch limit reached)." << std::endl;
+                    interpreter.beginBatchResolution();
+                    resolver::Resolver reResolver(interpreter);
+                    reResolver.resolve(statements);
+                }
+
+                interpreter.interpret(statements);
                 if (interpreter.hadRuntimeError()) {
                     hadError = true;
+                }
+
+                // Retain whenever a declaration batch was executed (even if a later
+                // statement errored at runtime) because earlier declarations remain
+                // live in the interpreter environment.
+                if (needsRetention) {
+                    programBatches.push_back(std::move(statements));
+                } else {
+                    interpreter.rollbackLastResolution();
                 }
             }
 

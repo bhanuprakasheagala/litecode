@@ -7,10 +7,12 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "ErrorReporter.hpp"
 #include "HostConfig.hpp"
 #include "Interpreter.hpp"
+#include "LoxCallable.hpp"
 #include "Parser.hpp"
 #include "Resolver.hpp"
 #include "Scanner.hpp"
@@ -323,4 +325,227 @@ TEST(InterpreterTest, ReplAutoResetClearsStateBetweenSuccessfulInputs) {
 
     std::filesystem::remove(outputPath);
     std::filesystem::remove(errorPath);
+}
+
+TEST(InterpreterTest, SupportsIdentityEqualityForCallablesAndInstances) {
+    RunResult result = runProgram(
+        "fun f() {} "
+        "fun g() {} "
+        "class A {} "
+        "var a1 = A(); "
+        "var a2 = A(); "
+        "var alias = a1; "
+        "print f == f; "
+        "print f == g; "
+        "print A == A; "
+        "print a1 == a1; "
+        "print a1 == alias; "
+        "print a1 == a2; "
+        "print a1 != a2;");
+
+    EXPECT_FALSE(result.parseError);
+    EXPECT_FALSE(result.resolveError);
+    EXPECT_FALSE(result.runtimeError);
+    EXPECT_EQ(result.out, "true\nfalse\ntrue\ntrue\ntrue\nfalse\ntrue\n");
+}
+
+TEST(InterpreterTest, LogicalOperatorsShortCircuitAndReturnOperands) {
+    RunResult result = runProgram(
+        "print \"hi\" or 2; "
+        "print nil or \"yes\"; "
+        "print false and \"no\"; "
+        "print 1 and \"ok\";");
+
+    EXPECT_FALSE(result.parseError);
+    EXPECT_FALSE(result.resolveError);
+    EXPECT_FALSE(result.runtimeError);
+    EXPECT_EQ(result.out, "hi\nyes\nfalse\nok\n");
+}
+
+TEST(InterpreterTest, BoundMethodsDetachAndFieldsShadowMethods) {
+    RunResult result = runProgram(
+        "class Greeter { "
+        "  init(name) { this.name = name; } "
+        "  greet() { return \"hi \" + this.name; } "
+        "} "
+        "var g = Greeter(\"Ada\"); "
+        "var detached = g.greet; "
+        "print detached(); "
+        "g.greet = \"shadowed\"; "
+        "print g.greet;");
+
+    EXPECT_FALSE(result.parseError);
+    EXPECT_FALSE(result.resolveError);
+    EXPECT_FALSE(result.runtimeError);
+    EXPECT_EQ(result.out, "hi Ada\nshadowed\n");
+}
+
+TEST(InterpreterTest, ResetBreaksBoundMethodInstanceCycles) {
+    interpreter::Interpreter interpreter;
+    lexer::Token methodName(lexer::TokenType::IDENTIFIER, "method", "", 1);
+    parser::FunctionStmt declaration(methodName, {}, {});
+    auto closure = std::make_shared<interpreter::Environment>();
+    auto method = std::make_shared<interpreter::LoxFunction>(&declaration, closure);
+    std::unordered_map<std::string, std::shared_ptr<interpreter::LoxFunction>> methods;
+    methods.emplace("method", method);
+    auto klass = std::make_shared<interpreter::LoxClass>("A", nullptr, std::move(methods));
+    auto instance = std::make_shared<interpreter::LoxInstance>(klass);
+    std::weak_ptr<interpreter::LoxInstance> weakInstance = instance;
+
+    auto boundMethod = method->bind(interpreter, instance);
+    lexer::Token fieldName(lexer::TokenType::IDENTIFIER, "callback", "", 1);
+    instance->set(fieldName, std::static_pointer_cast<interpreter::LoxCallable>(boundMethod));
+
+    boundMethod.reset();
+    instance.reset();
+    klass.reset();
+    method.reset();
+    EXPECT_FALSE(weakInstance.expired());
+
+    interpreter.resetState();
+
+    EXPECT_TRUE(weakInstance.expired());
+}
+
+TEST(InterpreterTest, NonClassSuperclassReportsErrorOnSuperclassLine) {
+    RunResult result = runProgram(
+        "var NotAClass = 123;\n"
+        "class Sub <\n"
+        "  NotAClass {}\n");
+
+    EXPECT_FALSE(result.parseError);
+    EXPECT_FALSE(result.resolveError);
+    EXPECT_TRUE(result.runtimeError);
+    EXPECT_NE(result.err.find("Superclass must be a class."), std::string::npos);
+    EXPECT_NE(result.err.find("[line 3]"), std::string::npos);
+}
+
+TEST(InterpreterTest, EnvFlagAndOptionSizeParsingRejectInvalidValues) {
+    setenv("LITECODE_TEST_FLAG", "", 1);
+    EXPECT_FALSE(litecode::envFlagEnabled("LITECODE_TEST_FLAG"));
+    setenv("LITECODE_TEST_FLAG", "0", 1);
+    EXPECT_FALSE(litecode::envFlagEnabled("LITECODE_TEST_FLAG"));
+    setenv("LITECODE_TEST_FLAG", "1", 1);
+    EXPECT_TRUE(litecode::envFlagEnabled("LITECODE_TEST_FLAG"));
+    unsetenv("LITECODE_TEST_FLAG");
+    EXPECT_FALSE(litecode::envFlagEnabled("LITECODE_TEST_FLAG"));
+
+    size_t parsed = 999;
+    EXPECT_FALSE(litecode::parseOptionSizeValue("", parsed));
+    EXPECT_FALSE(litecode::parseOptionSizeValue("   ", parsed));
+    EXPECT_FALSE(litecode::parseOptionSizeValue("-1", parsed));
+    EXPECT_FALSE(litecode::parseOptionSizeValue("+5", parsed));
+    EXPECT_FALSE(litecode::parseOptionSizeValue("5abc", parsed));
+    EXPECT_FALSE(litecode::parseOptionSizeValue("999999999999999999999999999999", parsed));
+    EXPECT_TRUE(litecode::parseOptionSizeValue(" 42 ", parsed));
+    EXPECT_EQ(parsed, 42u);
+
+    setenv("LITECODE_REPL_MAX_BATCHES", "-1", 1);
+    EXPECT_EQ(litecode::parsePositiveSizeEnv("LITECODE_REPL_MAX_BATCHES", 32, 64), 32u);
+    setenv("LITECODE_REPL_MAX_BATCHES", "5abc", 1);
+    EXPECT_EQ(litecode::parsePositiveSizeEnv("LITECODE_REPL_MAX_BATCHES", 32, 64), 32u);
+    unsetenv("LITECODE_REPL_MAX_BATCHES");
+}
+
+TEST(InterpreterTest, DiagnosticsCliFlagOverridesEnvironment) {
+    const std::string binary = findLitecodeBinary();
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path tempDir = std::filesystem::temp_directory_path();
+    const std::string scriptPath = (tempDir / ("litecode_diag_" + std::to_string(now) + ".lox")).string();
+    const std::string errPath = (tempDir / ("litecode_diag_err_" + std::to_string(now) + ".txt")).string();
+
+    {
+        std::ofstream script(scriptPath);
+        script << "print missingVar;\n";
+    }
+
+    const std::string cmdStructured =
+        "env LITECODE_STRUCTURED_DIAGNOSTICS=0 \"" + binary + "\" --diagnostics=structured \"" + scriptPath + "\" 2>\"" + errPath + "\"";
+    EXPECT_NE(std::system(cmdStructured.c_str()), 0);
+    {
+        std::ifstream err(errPath);
+        std::stringstream buf;
+        buf << err.rdbuf();
+        EXPECT_NE(buf.str().find("[runtime]"), std::string::npos);
+    }
+
+    const std::string cmdLegacy =
+        "env LITECODE_STRUCTURED_DIAGNOSTICS=1 \"" + binary + "\" --diagnostics=legacy \"" + scriptPath + "\" 2>\"" + errPath + "\"";
+    EXPECT_NE(std::system(cmdLegacy.c_str()), 0);
+    {
+        std::ifstream err(errPath);
+        std::stringstream buf;
+        buf << err.rdbuf();
+        EXPECT_EQ(buf.str().find("[runtime]"), std::string::npos);
+        EXPECT_NE(buf.str().find("Undefined variable 'missingVar'."), std::string::npos);
+    }
+
+    std::filesystem::remove(scriptPath);
+    std::filesystem::remove(errPath);
+}
+
+TEST(InterpreterTest, ReplMaxBatchesIgnoresDeclarationFreeLines) {
+    const std::string binary = findLitecodeBinary();
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path tempDir = std::filesystem::temp_directory_path();
+    const std::string outPath = (tempDir / ("litecode_batch_out_" + std::to_string(now) + ".txt")).string();
+    const std::string errPath = (tempDir / ("litecode_batch_err_" + std::to_string(now) + ".txt")).string();
+
+    const std::string command =
+        "\"" + binary + "\" --repl-max-batches=1 >\"" + outPath + "\" 2>\"" + errPath + "\" <<'EOF'\n"
+        "var x = 7;\n"
+        "print x;\n"
+        "print x + 1;\n"
+        ".quit\n"
+        "EOF";
+    EXPECT_EQ(std::system(command.c_str()), 0);
+
+    std::ifstream out(outPath);
+    std::stringstream outBuf;
+    outBuf << out.rdbuf();
+    EXPECT_EQ(outBuf.str().find("batch limit reached"), std::string::npos);
+    EXPECT_NE(outBuf.str().find("7"), std::string::npos);
+    EXPECT_NE(outBuf.str().find("8"), std::string::npos);
+
+    std::filesystem::remove(outPath);
+    std::filesystem::remove(errPath);
+}
+
+TEST(InterpreterTest, DumpAstWorksInVmMode) {
+    const std::string binary = findLitecodeBinary();
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path tempDir = std::filesystem::temp_directory_path();
+    const std::string scriptPath = (tempDir / ("litecode_vm_ast_" + std::to_string(now) + ".lox")).string();
+    const std::string outPath = (tempDir / ("litecode_vm_ast_out_" + std::to_string(now) + ".txt")).string();
+
+    {
+        std::ofstream script(scriptPath);
+        script << "print 1 + 2;\n";
+    }
+
+    const std::string command =
+        "\"" + binary + "\" --vm --dump-ast \"" + scriptPath + "\" >\"" + outPath + "\"";
+    EXPECT_EQ(std::system(command.c_str()), 0);
+
+    std::ifstream out(outPath);
+    std::stringstream outBuf;
+    outBuf << out.rdbuf();
+    EXPECT_NE(outBuf.str().find("(print (+ 1 2))"), std::string::npos);
+    EXPECT_NE(outBuf.str().find("3"), std::string::npos);
+
+    std::filesystem::remove(scriptPath);
+    std::filesystem::remove(outPath);
+}
+
+TEST(InterpreterTest, FormatsScientificNotationWithoutCorruptingExponent) {
+    RunResult result = runProgram(
+        "print 120000000000000000000; "
+        "print 0.00000000012; "
+        "print 10.0; "
+        "print 1.5;");
+
+    EXPECT_FALSE(result.parseError);
+    EXPECT_FALSE(result.resolveError);
+    EXPECT_FALSE(result.runtimeError);
+    EXPECT_EQ(result.out, "1.2e+20\n1.2e-10\n10\n1.5\n");
 }
