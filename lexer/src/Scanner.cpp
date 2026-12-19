@@ -128,10 +128,6 @@ namespace lexer {
             case '>' : return makeToken(match('=') ? TokenType::GREATER_EQUAL : TokenType::GREATER);
 
             case '/':
-                if (match('/')) {
-                    while (peek() != '\n' && !isAtEnd()) advance();
-                    return std::nullopt;
-                }
                 return makeToken(TokenType::SLASH);
 
             case '"':
