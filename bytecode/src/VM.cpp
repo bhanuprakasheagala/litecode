@@ -1,221 +1,343 @@
 #include "VM.hpp"
 
 #include <algorithm>
+#include <iomanip>
 #include <sstream>
 #include <utility>
 
 namespace bytecode {
 
-/**
- * @brief Executes a compiled chunk and writes any output to the provided stream.
- *
- * The VM loops over compiler-emitted instructions, mutates a value stack, and
- * returns RuntimeError when an operation encounters an invalid value or name.
- * It assumes bytecode operands and constant indices are valid; malformed chunks
- * are not verified before execution. This remains a bootstrap path, not a hardened
- * bytecode engine.
- */
 InterpretStatus VirtualMachine::interpret(const Chunk& chunk, std::ostream& out) {
+    return interpret(chunk, out, std::cerr);
+}
+
+InterpretStatus VirtualMachine::runtimeError(std::ostream& err, const std::string& message) {
+    err << message << '\n';
+    return InterpretStatus::RuntimeError;
+}
+
+bool VirtualMachine::pop(Value& out, std::ostream& err) {
+    if (stack_.empty()) {
+        err << "VM stack underflow.\n";
+        return false;
+    }
+    out = std::move(stack_.back());
+    stack_.pop_back();
+    return true;
+}
+
+bool VirtualMachine::readU8(const Chunk& chunk, uint8_t& out, std::ostream& err) {
+    if (ip_ >= chunk.code().size()) {
+        err << "Unexpected end of bytecode.\n";
+        return false;
+    }
+    out = chunk.code()[ip_++];
+    return true;
+}
+
+bool VirtualMachine::readU16(const Chunk& chunk, uint16_t& out, std::ostream& err) {
+    if (ip_ + 1 >= chunk.code().size()) {
+        err << "Unexpected end of bytecode operand.\n";
+        return false;
+    }
+    const uint16_t hi = chunk.code()[ip_++];
+    const uint16_t lo = chunk.code()[ip_++];
+    out = static_cast<uint16_t>((hi << 8) | lo);
+    return true;
+}
+
+InterpretStatus VirtualMachine::interpret(const Chunk& chunk, std::ostream& out, std::ostream& err) {
     returnValue_ = nullptr;
     hasReturnValue_ = false;
     ip_ = 0;
     stack_.clear();
 
-    while (ip_ < chunk.code().size()) {
-        const auto op = static_cast<OpCode>(chunk.code()[ip_++]);
+    const auto& code = chunk.code();
+    const auto& constants = chunk.constants();
+
+    while (ip_ < code.size()) {
+        const auto op = static_cast<OpCode>(code[ip_++]);
         switch (op) {
             case OpCode::Constant: {
-                const auto index = static_cast<std::size_t>(chunk.code()[ip_++]);
-                stack_.push_back(chunk.constants()[index]);
+                uint16_t index = 0;
+                if (!readU16(chunk, index, err)) return InterpretStatus::RuntimeError;
+                if (index >= constants.size()) {
+                    return runtimeError(err, "Constant index out of range.");
+                }
+                push(constants[index]);
                 break;
             }
             case OpCode::Nil:
-                stack_.push_back(nullptr);
+                push(nullptr);
                 break;
             case OpCode::True:
-                stack_.push_back(true);
+                push(true);
                 break;
             case OpCode::False:
-                stack_.push_back(false);
+                push(false);
                 break;
             case OpCode::Negate: {
-                const Value value = pop();
+                Value value;
+                if (!pop(value, err)) return InterpretStatus::RuntimeError;
                 if (!std::holds_alternative<double>(value)) {
-                    return InterpretStatus::RuntimeError;
+                    return runtimeError(err, "Operand must be a number.");
                 }
                 push(-std::get<double>(value));
                 break;
             }
             case OpCode::Add: {
-                const Value rhs = pop();
-                const Value lhs = pop();
+                Value rhs;
+                Value lhs;
+                if (!pop(rhs, err) || !pop(lhs, err)) return InterpretStatus::RuntimeError;
                 if (std::holds_alternative<double>(lhs) && std::holds_alternative<double>(rhs)) {
                     push(std::get<double>(lhs) + std::get<double>(rhs));
                 } else if (std::holds_alternative<std::string>(lhs) && std::holds_alternative<std::string>(rhs)) {
                     push(std::get<std::string>(lhs) + std::get<std::string>(rhs));
                 } else {
-                    return InterpretStatus::RuntimeError;
+                    return runtimeError(err, "Operands must be two numbers or two strings.");
                 }
                 break;
             }
             case OpCode::Subtract: {
-                const Value rhs = pop();
-                const Value lhs = pop();
+                Value rhs;
+                Value lhs;
+                if (!pop(rhs, err) || !pop(lhs, err)) return InterpretStatus::RuntimeError;
                 if (!std::holds_alternative<double>(lhs) || !std::holds_alternative<double>(rhs)) {
-                    return InterpretStatus::RuntimeError;
+                    return runtimeError(err, "Operands must be numbers.");
                 }
                 push(std::get<double>(lhs) - std::get<double>(rhs));
                 break;
             }
             case OpCode::Multiply: {
-                const Value rhs = pop();
-                const Value lhs = pop();
+                Value rhs;
+                Value lhs;
+                if (!pop(rhs, err) || !pop(lhs, err)) return InterpretStatus::RuntimeError;
                 if (!std::holds_alternative<double>(lhs) || !std::holds_alternative<double>(rhs)) {
-                    return InterpretStatus::RuntimeError;
+                    return runtimeError(err, "Operands must be numbers.");
                 }
                 push(std::get<double>(lhs) * std::get<double>(rhs));
                 break;
             }
             case OpCode::Divide: {
-                const Value rhs = pop();
-                const Value lhs = pop();
+                Value rhs;
+                Value lhs;
+                if (!pop(rhs, err) || !pop(lhs, err)) return InterpretStatus::RuntimeError;
                 if (!std::holds_alternative<double>(lhs) || !std::holds_alternative<double>(rhs)) {
-                    return InterpretStatus::RuntimeError;
+                    return runtimeError(err, "Operands must be numbers.");
                 }
                 push(std::get<double>(lhs) / std::get<double>(rhs));
                 break;
             }
             case OpCode::Equal: {
-                const Value rhs = pop();
-                const Value lhs = pop();
+                Value rhs;
+                Value lhs;
+                if (!pop(rhs, err) || !pop(lhs, err)) return InterpretStatus::RuntimeError;
                 push(isEqual(lhs, rhs));
                 break;
             }
+            case OpCode::NotEqual: {
+                Value rhs;
+                Value lhs;
+                if (!pop(rhs, err) || !pop(lhs, err)) return InterpretStatus::RuntimeError;
+                push(!isEqual(lhs, rhs));
+                break;
+            }
             case OpCode::Greater: {
-                const Value rhs = pop();
-                const Value lhs = pop();
+                Value rhs;
+                Value lhs;
+                if (!pop(rhs, err) || !pop(lhs, err)) return InterpretStatus::RuntimeError;
                 if (!std::holds_alternative<double>(lhs) || !std::holds_alternative<double>(rhs)) {
-                    return InterpretStatus::RuntimeError;
+                    return runtimeError(err, "Operands must be numbers.");
                 }
                 push(std::get<double>(lhs) > std::get<double>(rhs));
                 break;
             }
-            case OpCode::Less: {
-                const Value rhs = pop();
-                const Value lhs = pop();
+            case OpCode::GreaterEqual: {
+                Value rhs;
+                Value lhs;
+                if (!pop(rhs, err) || !pop(lhs, err)) return InterpretStatus::RuntimeError;
                 if (!std::holds_alternative<double>(lhs) || !std::holds_alternative<double>(rhs)) {
-                    return InterpretStatus::RuntimeError;
+                    return runtimeError(err, "Operands must be numbers.");
+                }
+                push(std::get<double>(lhs) >= std::get<double>(rhs));
+                break;
+            }
+            case OpCode::Less: {
+                Value rhs;
+                Value lhs;
+                if (!pop(rhs, err) || !pop(lhs, err)) return InterpretStatus::RuntimeError;
+                if (!std::holds_alternative<double>(lhs) || !std::holds_alternative<double>(rhs)) {
+                    return runtimeError(err, "Operands must be numbers.");
                 }
                 push(std::get<double>(lhs) < std::get<double>(rhs));
                 break;
             }
+            case OpCode::LessEqual: {
+                Value rhs;
+                Value lhs;
+                if (!pop(rhs, err) || !pop(lhs, err)) return InterpretStatus::RuntimeError;
+                if (!std::holds_alternative<double>(lhs) || !std::holds_alternative<double>(rhs)) {
+                    return runtimeError(err, "Operands must be numbers.");
+                }
+                push(std::get<double>(lhs) <= std::get<double>(rhs));
+                break;
+            }
             case OpCode::Print: {
-                const Value value = pop();
+                Value value;
+                if (!pop(value, err)) return InterpretStatus::RuntimeError;
                 out << stringify(value) << '\n';
                 break;
             }
-            case OpCode::Pop:
-                pop();
+            case OpCode::Pop: {
+                Value discarded;
+                if (!pop(discarded, err)) return InterpretStatus::RuntimeError;
                 break;
+            }
             case OpCode::Not: {
-                const Value value = pop();
+                Value value;
+                if (!pop(value, err)) return InterpretStatus::RuntimeError;
                 push(!isTruthy(value));
                 break;
             }
             case OpCode::JumpIfFalse: {
-                const auto target = static_cast<std::size_t>(chunk.code()[ip_++]);
-                if (!isTruthy(pop())) {
+                uint16_t target = 0;
+                if (!readU16(chunk, target, err)) return InterpretStatus::RuntimeError;
+                if (target > code.size()) {
+                    return runtimeError(err, "Jump target out of range.");
+                }
+                Value condition;
+                if (!pop(condition, err)) return InterpretStatus::RuntimeError;
+                if (!isTruthy(condition)) {
                     ip_ = target;
                 }
                 break;
             }
             case OpCode::Jump: {
-                const auto target = static_cast<std::size_t>(chunk.code()[ip_++]);
+                uint16_t target = 0;
+                if (!readU16(chunk, target, err)) return InterpretStatus::RuntimeError;
+                if (target > code.size()) {
+                    return runtimeError(err, "Jump target out of range.");
+                }
                 ip_ = target;
                 break;
             }
             case OpCode::DefineGlobal: {
-                const auto index = static_cast<std::size_t>(chunk.code()[ip_++]);
-                const std::string& name = std::get<std::string>(chunk.constants()[index]);
-                const Value value = pop();
-                globals_[name] = value;
+                uint16_t index = 0;
+                if (!readU16(chunk, index, err)) return InterpretStatus::RuntimeError;
+                if (index >= constants.size() || !std::holds_alternative<std::string>(constants[index])) {
+                    return runtimeError(err, "Invalid global name constant.");
+                }
+                const std::string& name = std::get<std::string>(constants[index]);
+                Value value;
+                if (!pop(value, err)) return InterpretStatus::RuntimeError;
+                (*globals_)[name] = value;
                 push(value);
                 break;
             }
             case OpCode::GetGlobal: {
-                const auto index = static_cast<std::size_t>(chunk.code()[ip_++]);
-                const std::string& name = std::get<std::string>(chunk.constants()[index]);
-                const auto it = globals_.find(name);
-                if (it == globals_.end()) {
-                    return InterpretStatus::RuntimeError;
+                uint16_t index = 0;
+                if (!readU16(chunk, index, err)) return InterpretStatus::RuntimeError;
+                if (index >= constants.size() || !std::holds_alternative<std::string>(constants[index])) {
+                    return runtimeError(err, "Invalid global name constant.");
+                }
+                const std::string& name = std::get<std::string>(constants[index]);
+                const auto it = globals_->find(name);
+                if (it == globals_->end()) {
+                    return runtimeError(err, "Undefined variable '" + name + "'.");
                 }
                 push(it->second);
                 break;
             }
             case OpCode::SetGlobal: {
-                const auto index = static_cast<std::size_t>(chunk.code()[ip_++]);
-                const std::string& name = std::get<std::string>(chunk.constants()[index]);
-                auto it = globals_.find(name);
-                if (it == globals_.end()) {
-                    return InterpretStatus::RuntimeError;
+                uint16_t index = 0;
+                if (!readU16(chunk, index, err)) return InterpretStatus::RuntimeError;
+                if (index >= constants.size() || !std::holds_alternative<std::string>(constants[index])) {
+                    return runtimeError(err, "Invalid global name constant.");
                 }
-                const Value value = pop();
+                const std::string& name = std::get<std::string>(constants[index]);
+                auto it = globals_->find(name);
+                if (it == globals_->end()) {
+                    return runtimeError(err, "Undefined variable '" + name + "'.");
+                }
+                Value value;
+                if (!pop(value, err)) return InterpretStatus::RuntimeError;
                 it->second = value;
                 push(value);
                 break;
             }
             case OpCode::GetLocal: {
-                const auto slot = static_cast<std::size_t>(chunk.code()[ip_++]);
+                uint16_t slot = 0;
+                if (!readU16(chunk, slot, err)) return InterpretStatus::RuntimeError;
                 if (slot >= locals_.size()) {
-                    return InterpretStatus::RuntimeError;
+                    return runtimeError(err, "Local variable slot out of range.");
                 }
                 push(locals_[slot]);
                 break;
             }
             case OpCode::SetLocal: {
-                const auto slot = static_cast<std::size_t>(chunk.code()[ip_++]);
+                uint16_t slot = 0;
+                if (!readU16(chunk, slot, err)) return InterpretStatus::RuntimeError;
                 if (slot >= locals_.size()) {
-                    locals_.resize(slot + 1);
+                    locals_.resize(static_cast<std::size_t>(slot) + 1);
                 }
-                const Value value = pop();
+                Value value;
+                if (!pop(value, err)) return InterpretStatus::RuntimeError;
                 locals_[slot] = value;
                 push(value);
                 break;
             }
             case OpCode::Call: {
-                const auto argCount = static_cast<std::size_t>(chunk.code()[ip_++]);
+                uint8_t argCount = 0;
+                if (!readU8(chunk, argCount, err)) return InterpretStatus::RuntimeError;
                 std::vector<Value> args;
                 args.reserve(argCount);
                 for (std::size_t i = 0; i < argCount; ++i) {
-                    args.push_back(pop());
+                    Value arg;
+                    if (!pop(arg, err)) return InterpretStatus::RuntimeError;
+                    args.push_back(std::move(arg));
                 }
                 std::reverse(args.begin(), args.end());
 
-                const auto callee = pop();
+                Value callee;
+                if (!pop(callee, err)) return InterpretStatus::RuntimeError;
                 if (!std::holds_alternative<std::shared_ptr<Function>>(callee)) {
-                    return InterpretStatus::RuntimeError;
+                    return runtimeError(err, "Can only call functions.");
                 }
 
                 const auto function = std::get<std::shared_ptr<Function>>(callee);
                 if (!function) {
-                    return InterpretStatus::RuntimeError;
+                    return runtimeError(err, "Can only call functions.");
+                }
+                if (args.size() != function->params.size()) {
+                    return runtimeError(
+                        err,
+                        "Expected " + std::to_string(function->params.size()) +
+                            " arguments but got " + std::to_string(args.size()) + ".");
                 }
 
-                const auto result = interpretFunction(*function, args, out);
-                push(result);
+                Value result = nullptr;
+                const InterpretStatus status = interpretFunction(*function, args, out, err, result);
+                if (status != InterpretStatus::Ok) {
+                    return status;
+                }
+                push(std::move(result));
                 break;
             }
             case OpCode::Return: {
                 if (!stack_.empty()) {
-                    returnValue_ = pop();
+                    returnValue_ = std::move(stack_.back());
+                    stack_.pop_back();
                 } else {
                     returnValue_ = nullptr;
                 }
                 hasReturnValue_ = true;
-                break;
+                if (!suppressResultOutput_) {
+                    out << stringify(returnValue_) << '\n';
+                }
+                return InterpretStatus::Ok;
             }
             default:
-                return InterpretStatus::RuntimeError;
+                return runtimeError(err, "Unknown bytecode opcode.");
         }
     }
 
@@ -223,7 +345,8 @@ InterpretStatus VirtualMachine::interpret(const Chunk& chunk, std::ostream& out)
         if (hasReturnValue_) {
             out << stringify(returnValue_) << '\n';
         } else if (!stack_.empty()) {
-            const Value value = pop();
+            const Value value = std::move(stack_.back());
+            stack_.pop_back();
             out << stringify(value) << '\n';
         }
     }
@@ -231,17 +354,13 @@ InterpretStatus VirtualMachine::interpret(const Chunk& chunk, std::ostream& out)
     return InterpretStatus::Ok;
 }
 
-/**
- * @brief Runs a function with a new VM instance and returns its stored return value.
- *
- * The callee receives a copy of the caller's globals and parameter-initialized
- * locals. Since the function object has no closure environment, it cannot capture
- * the lexical locals of its declaration site.
- */
-Value VirtualMachine::interpretFunction(const Function& function, const std::vector<Value>& args, std::ostream& out) {
+InterpretStatus VirtualMachine::interpretFunction(const Function& function,
+                                                  const std::vector<Value>& args,
+                                                  std::ostream& out,
+                                                  std::ostream& err,
+                                                  Value& resultOut) {
     VirtualMachine callee;
     callee.globals_ = globals_;
-    callee.locals_.clear();
     callee.locals_.resize(function.params.size());
     for (std::size_t i = 0; i < args.size() && i < function.params.size(); ++i) {
         callee.locals_[i] = args[i];
@@ -249,31 +368,18 @@ Value VirtualMachine::interpretFunction(const Function& function, const std::vec
     callee.suppressResultOutput_ = true;
 
     const Chunk functionChunk(function.code, function.constants);
-    const auto status = callee.interpret(functionChunk, out);
+    const auto status = callee.interpret(functionChunk, out, err);
     if (status != InterpretStatus::Ok) {
-        return nullptr;
+        return status;
     }
-    return callee.returnValue_;
+    resultOut = std::move(callee.returnValue_);
+    return InterpretStatus::Ok;
 }
 
-/** @brief Adds one value to the operand stack. */
 void VirtualMachine::push(const Value& value) {
     stack_.push_back(value);
 }
 
-/** @brief Reads the top operand without changing stack depth; requires a nonempty stack. */
-Value VirtualMachine::peek() const {
-    return stack_.back();
-}
-
-/** @brief Removes and returns the top operand; requires a nonempty stack. */
-Value VirtualMachine::pop() {
-    Value value = stack_.back();
-    stack_.pop_back();
-    return value;
-}
-
-/** @brief Applies Lox truthiness in the VM: nil and false are false, all else true. */
 bool VirtualMachine::isTruthy(const Value& value) {
     if (std::holds_alternative<std::nullptr_t>(value)) {
         return false;
@@ -284,7 +390,6 @@ bool VirtualMachine::isTruthy(const Value& value) {
     return true;
 }
 
-/** @brief Formats VM values for print instructions and the optional final result. */
 std::string VirtualMachine::stringify(const Value& value) {
     if (std::holds_alternative<std::nullptr_t>(value)) {
         return "nil";
@@ -294,8 +399,20 @@ std::string VirtualMachine::stringify(const Value& value) {
     }
     if (std::holds_alternative<double>(value)) {
         std::ostringstream out;
-        out << std::get<double>(value);
-        return out.str();
+        out << std::setprecision(15) << std::get<double>(value);
+        std::string text = out.str();
+
+        // Keep parity with Interpreter::stringify: trim trailing zeroes and a
+        // trailing decimal point only from the mantissa, never from an exponent
+        // (for example, "1.2e+20" must not be trimmed into "1.2e+2").
+        const std::size_t expPos = text.find_first_of("eE");
+        std::string mantissa = (expPos == std::string::npos) ? text : text.substr(0, expPos);
+        const std::string exponent = (expPos == std::string::npos) ? "" : text.substr(expPos);
+        if (mantissa.find('.') != std::string::npos) {
+            while (!mantissa.empty() && mantissa.back() == '0') mantissa.pop_back();
+            if (!mantissa.empty() && mantissa.back() == '.') mantissa.pop_back();
+        }
+        return mantissa + exponent;
     }
     if (std::holds_alternative<std::string>(value)) {
         return std::get<std::string>(value);
@@ -307,7 +424,6 @@ std::string VirtualMachine::stringify(const Value& value) {
     return "<unknown>";
 }
 
-/** @brief Compares VM scalar values; function values currently compare by function name. */
 bool VirtualMachine::isEqual(const Value& lhs, const Value& rhs) {
     if (lhs.index() != rhs.index()) {
         return false;
@@ -325,9 +441,8 @@ bool VirtualMachine::isEqual(const Value& lhs, const Value& rhs) {
         return std::get<std::string>(lhs) == std::get<std::string>(rhs);
     }
     if (std::holds_alternative<std::shared_ptr<Function>>(lhs)) {
-        const auto lhsFn = std::get<std::shared_ptr<Function>>(lhs);
-        const auto rhsFn = std::get<std::shared_ptr<Function>>(rhs);
-        return lhsFn && rhsFn && lhsFn->name == rhsFn->name;
+        return std::get<std::shared_ptr<Function>>(lhs) ==
+               std::get<std::shared_ptr<Function>>(rhs);
     }
     return false;
 }

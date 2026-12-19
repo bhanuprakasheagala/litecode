@@ -46,24 +46,33 @@ public:
      */
     Chunk compileProgram(const std::vector<parser::StmtPtr>& statements);
 
+    bool hadError() const { return hadError_; }
+    const std::string& errorMessage() const { return errorMessage_; }
+
 private:
     std::vector<std::unordered_map<std::string, std::size_t>> scopes_;
+    std::vector<std::size_t> scopeBaseSlots_;
+    std::size_t nextLocalSlot_ = 0;
     std::unordered_set<std::string> globals_;
+    bool hadError_ = false;
+    std::string errorMessage_;
 
+    void reportError(const std::string& message);
+    void emitConstantOperand(Chunk& chunk, ConstantValue value);
     /** @brief Adds an empty local-name-to-slot frame for a block or function body. */
     void beginScope();
     /** @brief Drops the current compile-time name frame after its block is emitted. */
     void endScope();
     /** @brief Searches active local frames from innermost outward and returns the slot. */
     bool resolveLocal(const std::string& name, std::size_t& slot) const;
-    /** @brief Assigns the next slot in the current frame to a newly declared local. */
-    std::size_t declareLocal(const std::string& name);
+    /** @brief Assigns the next cumulative local slot in the current frame. */
+    bool declareLocal(const std::string& name, std::size_t& slotOut);
     /** @brief Emits one supported statement and its stack cleanup/control-flow operands. */
     void emitStatement(Chunk& chunk, const parser::Stmt& stmt);
     /** @brief Emits one supported expression with its result left on the operand stack. */
     void emitExpression(Chunk& chunk, const parser::Expr& expr);
-    /** @brief Writes a jump target into its operand byte; targets are currently truncated to 8 bits. */
-    static void patchJump(Chunk& chunk, std::size_t jumpIndex, std::size_t target);
+    /** @brief Patches a previously reserved 16-bit jump operand with `target`. */
+    void patchJump(Chunk& chunk, std::size_t jumpIndex, std::size_t target);
 };
 
 }  // namespace bytecode

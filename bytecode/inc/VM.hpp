@@ -43,43 +43,43 @@ using Value = std::variant<std::nullptr_t, bool, double, std::string, std::share
  * authoritative runtime.
  *
  * The VM uses an operand stack, local slots, and globals. Function calls use fresh
- * VM frames with copied globals; lexical closures and the parsed class/property
- * opcodes are not implemented by this execution loop.
+ * VM frames that share the caller's global store; lexical closures and the parsed
+ * class/property opcodes are not implemented by this execution loop.
  */
 class VirtualMachine {
 public:
     VirtualMachine() = default;
+    VirtualMachine(const VirtualMachine&) = delete;
+    VirtualMachine& operator=(const VirtualMachine&) = delete;
+    VirtualMachine(VirtualMachine&&) = delete;
+    VirtualMachine& operator=(VirtualMachine&&) = delete;
 
     /**
-     * @brief Executes one compiled chunk and writes output through the supplied stream.
-     * @param chunk Bytecode chunk to interpret.
-     * @param out Output stream for `print` statements and diagnostics.
-     * @return Status describing whether execution succeeded or failed.
+     * @brief Executes one compiled chunk, writing stdout to `out` and diagnostics to `err`.
      */
+    InterpretStatus interpret(const Chunk& chunk, std::ostream& out, std::ostream& err);
     InterpretStatus interpret(const Chunk& chunk, std::ostream& out);
 
 private:
     std::vector<Value> stack_;
     std::vector<Value> locals_;
-    std::unordered_map<std::string, Value> globals_;
+    std::unordered_map<std::string, Value> ownedGlobals_;
+    std::unordered_map<std::string, Value>* globals_ = &ownedGlobals_;
     Value returnValue_ = nullptr;
     bool hasReturnValue_ = false;
     bool suppressResultOutput_ = false;
     std::size_t ip_ = 0;
 
     void push(const Value& value);
-    /** @brief Reads the operand-stack top; caller must ensure the stack is nonempty. */
-    Value peek() const;
-    /** @brief Removes the operand-stack top; caller must ensure the stack is nonempty. */
-    Value pop();
-    /**
-     * @brief Runs a function in a fresh VM frame initialized from the arguments.
-     *
-     * Globals are copied into the callee VM, and local slots are initialized from
-     * parameters. This is not closure capture; a failed nested execution currently
-     * returns nil to the caller rather than propagating its status.
-     */
-    Value interpretFunction(const Function& function, const std::vector<Value>& args, std::ostream& out);
+    bool pop(Value& out, std::ostream& err);
+    bool readU8(const Chunk& chunk, uint8_t& out, std::ostream& err);
+    bool readU16(const Chunk& chunk, uint16_t& out, std::ostream& err);
+    InterpretStatus runtimeError(std::ostream& err, const std::string& message);
+    InterpretStatus interpretFunction(const Function& function,
+                                      const std::vector<Value>& args,
+                                      std::ostream& out,
+                                      std::ostream& err,
+                                      Value& resultOut);
 
     static bool isTruthy(const Value& value);
     static bool isEqual(const Value& lhs, const Value& rhs);

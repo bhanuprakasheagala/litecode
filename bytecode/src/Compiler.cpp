@@ -2,62 +2,74 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <utility>
 
 namespace bytecode {
 
-/**
- * @brief Creates the compiler with a single global scope frame.
- */
 Compiler::Compiler() {
     scopes_.emplace_back();
 }
 
-/**
- * @brief Compiles a single expression into a chunk that leaves a result on the
- * stack.
- */
-/** @brief Emits the expression and a Return opcode so the VM exposes its resulting value. */
+void Compiler::reportError(const std::string& message) {
+    if (!hadError_) {
+        hadError_ = true;
+        errorMessage_ = message;
+    }
+}
+
+void Compiler::emitConstantOperand(Chunk& chunk, ConstantValue value) {
+    if (!chunk.writeConstant(std::move(value))) {
+        reportError("Too many constants in one chunk.");
+    }
+}
+
 Chunk Compiler::compileExpression(const parser::Expr& expr) {
+    hadError_ = false;
+    errorMessage_.clear();
+
     Chunk chunk;
     emitExpression(chunk, expr);
     chunk.writeOp(OpCode::Return);
     return chunk;
 }
 
-/**
- * @brief Compiles a program into a chunk that leaves a result on the stack.
- */
-/**
- * @brief Emits top-level statements in source order without a final Return instruction.
- *
- * Program statements perform their own stack cleanup. A synthetic Return here
- * would incorrectly turn the final stack item into expression-result output.
- */
 Chunk Compiler::compileProgram(const std::vector<parser::StmtPtr>& statements) {
+    hadError_ = false;
+    errorMessage_.clear();
+
     Chunk chunk;
     for (const auto& statement : statements) {
+        if (!statement) {
+            continue;
+        }
         emitStatement(chunk, *statement);
+        if (hadError_) {
+            break;
+        }
     }
     return chunk;
 }
 
-/** @brief Starts a slot namespace whose local declarations shadow outer names. */
 void Compiler::beginScope() {
+    scopeBaseSlots_.push_back(nextLocalSlot_);
     scopes_.emplace_back();
 }
 
-/** @brief Removes compile-time name visibility when leaving the current block. */
 void Compiler::endScope() {
-    if (!scopes_.empty()) {
+    if (scopes_.size() > 1) {
         scopes_.pop_back();
+        if (!scopeBaseSlots_.empty()) {
+            nextLocalSlot_ = scopeBaseSlots_.back();
+            scopeBaseSlots_.pop_back();
+        }
     }
 }
 
-/** @brief Finds the nearest active local; a miss causes the emitter to use global bytecode. */
 bool Compiler::resolveLocal(const std::string& name, std::size_t& slot) const {
-    for (int depth = static_cast<int>(scopes_.size()) - 1; depth >= 0; --depth) {
-        const auto& scope = scopes_[static_cast<std::size_t>(depth)];
+    for (std::size_t depth = scopes_.size(); depth > 1; --depth) {
+        const auto& scope = scopes_[depth - 1];
         const auto it = scope.find(name);
         if (it != scope.end()) {
             slot = it->second;
@@ -67,22 +79,27 @@ bool Compiler::resolveLocal(const std::string& name, std::size_t& slot) const {
     return false;
 }
 
-/** @brief Allocates the next slot in the current frame; slot lifetime follows emitted scope nesting. */
-std::size_t Compiler::declareLocal(const std::string& name) {
+bool Compiler::declareLocal(const std::string& name, std::size_t& slotOut) {
     auto& scope = scopes_.back();
-    const auto slot = scope.size();
+    if (scope.count(name) != 0) {
+        reportError("Already a variable with this name in this scope.");
+        return false;
+    }
+    if (nextLocalSlot_ > 0xFFFFu) {
+        reportError("Too many local variables in one scope.");
+        return false;
+    }
+    const std::size_t slot = nextLocalSlot_++;
     scope[name] = slot;
-    return slot;
+    slotOut = slot;
+    return true;
 }
 
-/**
- * @brief Lowers supported statements while maintaining the VM stack contract.
- *
- * Expression statements and declarations explicitly discard their temporary
- * results. Function declarations are installed as globals in this bootstrap
- * compiler; they do not capture local environments.
- */
 void Compiler::emitStatement(Chunk& chunk, const parser::Stmt& stmt) {
+    if (hadError_) {
+        return;
+    }
+
     if (const auto* expression = dynamic_cast<const parser::ExpressionStmt*>(&stmt)) {
         emitExpression(chunk, *expression->expression);
         chunk.writeOp(OpCode::Pop);
@@ -105,34 +122,71 @@ void Compiler::emitStatement(Chunk& chunk, const parser::Stmt& stmt) {
         if (scopes_.size() == 1) {
             globals_.insert(var->name.getLexeme());
             chunk.writeOp(OpCode::DefineGlobal);
-            chunk.writeConstant(var->name.getLexeme());
+            emitConstantOperand(chunk, var->name.getLexeme());
         } else {
-            const auto slot = declareLocal(var->name.getLexeme());
+            std::size_t slot = 0;
+            if (!declareLocal(var->name.getLexeme(), slot)) {
+                return;
+            }
             chunk.writeOp(OpCode::SetLocal);
-            chunk.write(static_cast<uint8_t>(slot));
+            chunk.writeU16(static_cast<uint16_t>(slot));
         }
         chunk.writeOp(OpCode::Pop);
         return;
     }
 
     if (const auto* function = dynamic_cast<const parser::FunctionStmt*>(&stmt)) {
+        if (scopes_.size() != 1) {
+            reportError("Local functions are not supported in the bytecode VM.");
+            return;
+        }
+        if (function->params.size() > 255) {
+            reportError("Can't have more than 255 parameters.");
+            return;
+        }
+
+        const auto savedScopes = std::move(scopes_);
+        const auto savedBases = std::move(scopeBaseSlots_);
+        const std::size_t savedNextSlot = nextLocalSlot_;
+
+        scopes_.clear();
+        scopes_.emplace_back();
+        scopeBaseSlots_.clear();
+        nextLocalSlot_ = 0;
+
         Chunk functionChunk;
         beginScope();
         for (const auto& param : function->params) {
-            declareLocal(param.getLexeme());
+            std::size_t slot = 0;
+            if (!declareLocal(param.getLexeme(), slot)) {
+                break;
+            }
         }
         for (const auto& bodyStmt : function->body) {
-            emitStatement(functionChunk, *bodyStmt);
+            if (bodyStmt) {
+                emitStatement(functionChunk, *bodyStmt);
+            }
+            if (hadError_) {
+                break;
+            }
         }
-        if (functionChunk.code().empty() || functionChunk.code().back() != static_cast<uint8_t>(OpCode::Return)) {
+        if (!hadError_ && (functionChunk.code().empty() ||
+                           functionChunk.code().back() != static_cast<uint8_t>(OpCode::Return))) {
             functionChunk.writeOp(OpCode::Nil);
             functionChunk.writeOp(OpCode::Return);
         }
         endScope();
 
+        scopes_ = savedScopes;
+        scopeBaseSlots_ = savedBases;
+        nextLocalSlot_ = savedNextSlot;
+
+        if (hadError_) {
+            return;
+        }
+
         auto fn = std::make_shared<Function>();
         fn->name = function->name.getLexeme();
-        fn->params = std::vector<std::string>();
         for (const auto& param : function->params) {
             fn->params.push_back(param.getLexeme());
         }
@@ -141,14 +195,18 @@ void Compiler::emitStatement(Chunk& chunk, const parser::Stmt& stmt) {
 
         globals_.insert(function->name.getLexeme());
         chunk.writeOp(OpCode::Constant);
-        chunk.writeConstant(fn);
+        emitConstantOperand(chunk, fn);
         chunk.writeOp(OpCode::DefineGlobal);
-        chunk.writeConstant(function->name.getLexeme());
+        emitConstantOperand(chunk, function->name.getLexeme());
         chunk.writeOp(OpCode::Pop);
         return;
     }
 
     if (const auto* returnStmt = dynamic_cast<const parser::ReturnStmt*>(&stmt)) {
+        if (scopes_.size() == 1) {
+            reportError("Can't return from top-level code.");
+            return;
+        }
         if (returnStmt->value) {
             emitExpression(chunk, *returnStmt->value);
         } else {
@@ -161,7 +219,12 @@ void Compiler::emitStatement(Chunk& chunk, const parser::Stmt& stmt) {
     if (const auto* block = dynamic_cast<const parser::BlockStmt*>(&stmt)) {
         beginScope();
         for (const auto& statement : block->statements) {
-            emitStatement(chunk, *statement);
+            if (statement) {
+                emitStatement(chunk, *statement);
+            }
+            if (hadError_) {
+                break;
+            }
         }
         endScope();
         return;
@@ -171,13 +234,13 @@ void Compiler::emitStatement(Chunk& chunk, const parser::Stmt& stmt) {
         emitExpression(chunk, *ifStmt->condition);
         chunk.writeOp(OpCode::JumpIfFalse);
         const std::size_t falseJumpIndex = chunk.code().size();
-        chunk.write(0);
+        chunk.writeU16(0);
 
         emitStatement(chunk, *ifStmt->thenBranch);
         if (ifStmt->elseBranch) {
             chunk.writeOp(OpCode::Jump);
             const std::size_t endJumpIndex = chunk.code().size();
-            chunk.write(0);
+            chunk.writeU16(0);
 
             patchJump(chunk, falseJumpIndex, chunk.code().size());
             emitStatement(chunk, *ifStmt->elseBranch);
@@ -190,27 +253,35 @@ void Compiler::emitStatement(Chunk& chunk, const parser::Stmt& stmt) {
 
     if (const auto* whileStmt = dynamic_cast<const parser::WhileStmt*>(&stmt)) {
         const std::size_t loopStart = chunk.code().size();
+        if (loopStart > 0xFFFFu) {
+            reportError("Jump target exceeds 16-bit bytecode limit.");
+            return;
+        }
         emitExpression(chunk, *whileStmt->condition);
         chunk.writeOp(OpCode::JumpIfFalse);
         const std::size_t exitJumpIndex = chunk.code().size();
-        chunk.write(0);
+        chunk.writeU16(0);
 
         emitStatement(chunk, *whileStmt->body);
         chunk.writeOp(OpCode::Jump);
-        chunk.write(static_cast<uint8_t>(loopStart));
+        chunk.writeU16(static_cast<uint16_t>(loopStart));
         patchJump(chunk, exitJumpIndex, chunk.code().size());
         return;
     }
+
+    if (dynamic_cast<const parser::ClassStmt*>(&stmt) != nullptr) {
+        reportError("Classes are not yet supported in the bytecode VM.");
+        return;
+    }
+
+    reportError("Unsupported statement in the bytecode VM.");
 }
 
-/**
- * @brief Lowers supported expressions so each successful path leaves one value.
- *
- * Names are encoded as local-slot operations when found in active compile-time
- * scopes and otherwise as global-name constants. Unhandled AST node types have
- * no fallback diagnostic in this experimental compiler.
- */
 void Compiler::emitExpression(Chunk& chunk, const parser::Expr& expr) {
+    if (hadError_) {
+        return;
+    }
+
     if (const auto* literal = dynamic_cast<const parser::Literal*>(&expr)) {
         if (std::holds_alternative<std::nullptr_t>(literal->value)) {
             chunk.writeOp(OpCode::Nil);
@@ -222,12 +293,12 @@ void Compiler::emitExpression(Chunk& chunk, const parser::Expr& expr) {
         }
         if (std::holds_alternative<double>(literal->value)) {
             chunk.writeOp(OpCode::Constant);
-            chunk.writeConstant(std::get<double>(literal->value));
+            emitConstantOperand(chunk, std::get<double>(literal->value));
             return;
         }
         if (std::holds_alternative<std::string>(literal->value)) {
             chunk.writeOp(OpCode::Constant);
-            chunk.writeConstant(std::get<std::string>(literal->value));
+            emitConstantOperand(chunk, std::get<std::string>(literal->value));
             return;
         }
         return;
@@ -253,13 +324,23 @@ void Compiler::emitExpression(Chunk& chunk, const parser::Expr& expr) {
             case lexer::TokenType::GREATER:
                 chunk.writeOp(OpCode::Greater);
                 break;
+            case lexer::TokenType::GREATER_EQUAL:
+                chunk.writeOp(OpCode::GreaterEqual);
+                break;
             case lexer::TokenType::LESS:
                 chunk.writeOp(OpCode::Less);
+                break;
+            case lexer::TokenType::LESS_EQUAL:
+                chunk.writeOp(OpCode::LessEqual);
                 break;
             case lexer::TokenType::EQUAL_EQUAL:
                 chunk.writeOp(OpCode::Equal);
                 break;
+            case lexer::TokenType::BANG_EQUAL:
+                chunk.writeOp(OpCode::NotEqual);
+                break;
             default:
+                reportError("Unsupported binary operator in the bytecode VM.");
                 break;
         }
         return;
@@ -271,11 +352,17 @@ void Compiler::emitExpression(Chunk& chunk, const parser::Expr& expr) {
             chunk.writeOp(OpCode::Negate);
         } else if (unary->op.getType() == lexer::TokenType::BANG) {
             chunk.writeOp(OpCode::Not);
+        } else {
+            reportError("Unsupported unary operator in the bytecode VM.");
         }
         return;
     }
 
     if (const auto* call = dynamic_cast<const parser::Call*>(&expr)) {
+        if (call->arguments.size() > 255) {
+            reportError("Can't have more than 255 arguments.");
+            return;
+        }
         emitExpression(chunk, *call->callee);
         for (const auto& argument : call->arguments) {
             emitExpression(chunk, *argument);
@@ -294,10 +381,10 @@ void Compiler::emitExpression(Chunk& chunk, const parser::Expr& expr) {
         std::size_t slot = 0;
         if (resolveLocal(variable->name.getLexeme(), slot)) {
             chunk.writeOp(OpCode::GetLocal);
-            chunk.write(static_cast<uint8_t>(slot));
+            chunk.writeU16(static_cast<uint16_t>(slot));
         } else {
             chunk.writeOp(OpCode::GetGlobal);
-            chunk.writeConstant(variable->name.getLexeme());
+            emitConstantOperand(chunk, variable->name.getLexeme());
         }
         return;
     }
@@ -307,25 +394,39 @@ void Compiler::emitExpression(Chunk& chunk, const parser::Expr& expr) {
         std::size_t slot = 0;
         if (resolveLocal(assign->name.getLexeme(), slot)) {
             chunk.writeOp(OpCode::SetLocal);
-            chunk.write(static_cast<uint8_t>(slot));
-        } else if (globals_.find(assign->name.getLexeme()) != globals_.end()) {
-            chunk.writeOp(OpCode::SetGlobal);
-            chunk.writeConstant(assign->name.getLexeme());
+            chunk.writeU16(static_cast<uint16_t>(slot));
         } else {
-            globals_.insert(assign->name.getLexeme());
-            chunk.writeOp(OpCode::DefineGlobal);
-            chunk.writeConstant(assign->name.getLexeme());
+            chunk.writeOp(OpCode::SetGlobal);
+            emitConstantOperand(chunk, assign->name.getLexeme());
         }
         return;
     }
-}
 
-/** @brief Patches a previously reserved operand byte with the absolute target offset. */
-void Compiler::patchJump(Chunk& chunk, std::size_t jumpIndex, std::size_t target) {
-    if (jumpIndex >= chunk.code().size()) {
+    if (dynamic_cast<const parser::Logical*>(&expr) != nullptr) {
+        reportError("Logical operators ('and'/'or') are not yet supported in the bytecode VM.");
         return;
     }
-    chunk.writeAt(jumpIndex, static_cast<uint8_t>(target));
+    if (dynamic_cast<const parser::Get*>(&expr) != nullptr ||
+        dynamic_cast<const parser::Set*>(&expr) != nullptr ||
+        dynamic_cast<const parser::This*>(&expr) != nullptr ||
+        dynamic_cast<const parser::Super*>(&expr) != nullptr) {
+        reportError("Classes, properties, 'this', and 'super' are not yet supported in the bytecode VM.");
+        return;
+    }
+
+    reportError("Unsupported expression in the bytecode VM.");
+}
+
+void Compiler::patchJump(Chunk& chunk, std::size_t jumpIndex, std::size_t target) {
+    if (target > 0xFFFFu) {
+        reportError("Jump target exceeds 16-bit bytecode limit.");
+        return;
+    }
+    if (jumpIndex + 1 >= chunk.code().size()) {
+        reportError("Invalid jump patch offset.");
+        return;
+    }
+    chunk.writeU16At(jumpIndex, static_cast<uint16_t>(target));
 }
 
 }  // namespace bytecode

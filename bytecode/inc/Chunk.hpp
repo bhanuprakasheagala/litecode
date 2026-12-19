@@ -44,8 +44,11 @@ enum class OpCode : std::uint8_t {
     Multiply,
     Divide,
     Equal,
+    NotEqual,
     Greater,
+    GreaterEqual,
     Less,
+    LessEqual,
     Print,
     Pop,
     True,
@@ -95,24 +98,40 @@ public:
         }
     }
 
+    /** @brief Appends a big-endian 16-bit unsigned operand. */
+    void writeU16(uint16_t value) {
+        write(static_cast<uint8_t>((value >> 8) & 0xFF));
+        write(static_cast<uint8_t>(value & 0xFF));
+    }
+
+    /** @brief Replaces a big-endian 16-bit operand starting at `index`. */
+    void writeU16At(std::size_t index, uint16_t value) {
+        if (index + 1 < code_.size()) {
+            code_[index] = static_cast<uint8_t>((value >> 8) & 0xFF);
+            code_[index + 1] = static_cast<uint8_t>(value & 0xFF);
+        }
+    }
+
     /** @brief Encodes an opcode as one byte. */
     void writeOp(OpCode op) {
         write(static_cast<uint8_t>(op));
     }
 
     /**
-     * @brief Adds a constant and emits its pool index as a one-byte operand.
-     *
-     * Callers must keep the pool within the operand's representable range; this
-     * low-level container does not diagnose index overflow.
+     * @brief Adds a constant and emits its pool index as a 16-bit operand.
+     * @return True if the constant fits within the 16-bit pool limit.
      */
-    void writeConstant(ConstantValue value) {
+    bool writeConstant(ConstantValue value) {
+        if (constants_.size() > 0xFFFFu) {
+            return false;
+        }
         constants_.push_back(std::move(value));
-        write(static_cast<uint8_t>(constants_.size() - 1));
+        writeU16(static_cast<uint16_t>(constants_.size() - 1));
+        return true;
     }
 
-    void writeConstantValue(std::shared_ptr<Function> value) {
-        writeConstant(ConstantValue{std::move(value)});
+    bool writeConstantValue(std::shared_ptr<Function> value) {
+        return writeConstant(ConstantValue{std::move(value)});
     }
 
     const std::vector<uint8_t>& code() const { return code_; }

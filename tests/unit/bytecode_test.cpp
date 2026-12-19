@@ -2,16 +2,69 @@
 
 #include <memory>
 #include <sstream>
+#include <string>
 #include <variant>
 
 #include "Compiler.hpp"
+#include "ErrorReporter.hpp"
+#include "Parser.hpp"
+#include "Scanner.hpp"
 #include "VM.hpp"
+
+namespace {
+
+struct VmRunResult {
+    bool compileError = false;
+    std::string compileErr;
+    bytecode::InterpretStatus status = bytecode::InterpretStatus::Ok;
+    std::string out;
+    std::string err;
+};
+
+VmRunResult runVmSource(const std::string& source) {
+    VmRunResult result;
+    lexer::ErrorReporter::reset();
+    lexer::Scanner scanner(source);
+    auto tokens = scanner.scanTokens();
+    if (lexer::ErrorReporter::hadError()) {
+        result.compileError = true;
+        result.compileErr = "lex error";
+        return result;
+    }
+
+    parser::Parser parser(tokens);
+    auto statements = parser.parse();
+    if (parser.hadError()) {
+        result.compileError = true;
+        result.compileErr = "parse error";
+        return result;
+    }
+
+    bytecode::Compiler compiler;
+    bytecode::Chunk chunk = compiler.compileProgram(statements);
+    if (compiler.hadError()) {
+        result.compileError = true;
+        result.compileErr = compiler.errorMessage();
+        return result;
+    }
+
+    std::ostringstream out;
+    std::ostringstream err;
+    bytecode::VirtualMachine vm;
+    result.status = vm.interpret(chunk, out, err);
+    result.out = out.str();
+    result.err = err.str();
+    return result;
+}
+
+}  // namespace
 
 TEST(BytecodeTest, CompilesSimpleLiteralAndBinaryExpression) {
     auto literal = std::make_unique<parser::Literal>(42.0);
     bytecode::Compiler compiler;
     bytecode::Chunk chunk = compiler.compileExpression(*literal);
 
+    EXPECT_FALSE(compiler.hadError());
     EXPECT_FALSE(chunk.code().empty());
     EXPECT_EQ(chunk.constants().size(), 1u);
     EXPECT_TRUE(std::holds_alternative<double>(chunk.constants()[0]));
@@ -23,6 +76,7 @@ TEST(BytecodeTest, CompilesSimpleLiteralAndBinaryExpression) {
     auto binary = std::make_unique<parser::Binary>(std::move(left), std::move(op), std::move(right));
 
     bytecode::Chunk binaryChunk = compiler.compileExpression(*binary);
+    EXPECT_FALSE(compiler.hadError());
     EXPECT_GT(binaryChunk.code().size(), 0u);
     EXPECT_GE(binaryChunk.constants().size(), 2u);
 }
@@ -36,11 +90,13 @@ TEST(BytecodeTest, ExecutesCompiledArithmeticChunk) {
 
     bytecode::Chunk chunk = compiler.compileExpression(*expr);
     std::ostringstream output;
+    std::ostringstream err;
     bytecode::VirtualMachine vm;
-    auto status = vm.interpret(chunk, output);
+    auto status = vm.interpret(chunk, output, err);
 
     EXPECT_EQ(status, bytecode::InterpretStatus::Ok);
     EXPECT_EQ(output.str(), "42\n");
+    EXPECT_TRUE(err.str().empty());
 }
 
 TEST(BytecodeTest, StoresAndReadsGlobalsAcrossInterpretCalls) {
@@ -48,149 +104,143 @@ TEST(BytecodeTest, StoresAndReadsGlobalsAcrossInterpretCalls) {
     bytecode::VirtualMachine vm;
 
     lexer::Token name(lexer::TokenType::IDENTIFIER, "x", "", 1);
-    auto assign = std::make_unique<parser::Assign>(name, std::make_unique<parser::Literal>(21.0));
-    auto assignChunk = compiler.compileExpression(*assign);
+    std::vector<parser::StmtPtr> declProgram;
+    declProgram.push_back(std::make_unique<parser::VarStmt>(name, std::make_unique<parser::Literal>(21.0)));
+    auto declChunk = compiler.compileProgram(declProgram);
 
-    std::ostringstream assignOutput;
-    EXPECT_EQ(vm.interpret(assignChunk, assignOutput), bytecode::InterpretStatus::Ok);
-    EXPECT_EQ(assignOutput.str(), "21\n");
+    std::ostringstream declOutput;
+    std::ostringstream err;
+    EXPECT_EQ(vm.interpret(declChunk, declOutput, err), bytecode::InterpretStatus::Ok);
 
-    lexer::Token readName(lexer::TokenType::IDENTIFIER, "x", "", 1);
-    auto variable = std::make_unique<parser::Variable>(readName);
+    auto variable = std::make_unique<parser::Variable>(name);
     auto readChunk = compiler.compileExpression(*variable);
 
     std::ostringstream readOutput;
-    EXPECT_EQ(vm.interpret(readChunk, readOutput), bytecode::InterpretStatus::Ok);
+    EXPECT_EQ(vm.interpret(readChunk, readOutput, err), bytecode::InterpretStatus::Ok);
     EXPECT_EQ(readOutput.str(), "21\n");
 }
 
-TEST(BytecodeTest, SupportsBlockScopedLocalVariables) {
-    bytecode::Compiler compiler;
-    bytecode::VirtualMachine vm;
-
-    lexer::Token xName(lexer::TokenType::IDENTIFIER, "x", "", 1);
-    auto xDecl = std::make_unique<parser::VarStmt>(xName, std::make_unique<parser::Literal>(10.0));
-
-    lexer::Token yName(lexer::TokenType::IDENTIFIER, "y", "", 1);
-    auto xRead = std::make_unique<parser::Variable>(xName);
-    auto five = std::make_unique<parser::Literal>(5.0);
-    lexer::Token plus(lexer::TokenType::PLUS, "+", "", 1);
-    auto sum = std::make_unique<parser::Binary>(std::move(xRead), std::move(plus), std::move(five));
-    auto yDecl = std::make_unique<parser::VarStmt>(yName, std::move(sum));
-    auto yPrint = std::make_unique<parser::PrintStmt>(std::make_unique<parser::Variable>(yName));
-
-    std::vector<parser::StmtPtr> blockStatements;
-    blockStatements.push_back(std::move(yDecl));
-    blockStatements.push_back(std::move(yPrint));
-    auto block = std::make_unique<parser::BlockStmt>(std::move(blockStatements));
-
-    std::vector<parser::StmtPtr> program;
-    program.push_back(std::move(xDecl));
-    program.push_back(std::move(block));
-
-    auto chunk = compiler.compileProgram(program);
-    std::ostringstream output;
-    EXPECT_EQ(vm.interpret(chunk, output), bytecode::InterpretStatus::Ok);
-    EXPECT_EQ(output.str(), "15\n");
+TEST(BytecodeTest, UndefinedGlobalAssignmentFailsWithDiagnostic) {
+    auto res = runVmSource("missing = 5;");
+    EXPECT_FALSE(res.compileError);
+    EXPECT_EQ(res.status, bytecode::InterpretStatus::RuntimeError);
+    EXPECT_NE(res.err.find("Undefined variable 'missing'."), std::string::npos);
 }
 
-TEST(BytecodeTest, SupportsConditionalAndLoopExecution) {
-    bytecode::Compiler compiler;
-    bytecode::VirtualMachine vm;
+TEST(BytecodeTest, EarlyReturnStopsFunctionExecution) {
+    auto res = runVmSource(
+        "fun test(x) {"
+        "  if (x > 0) {"
+        "    return 1;"
+        "  }"
+        "  print \"should not run\";"
+        "  return 2;"
+        "}"
+        "print test(5);");
 
-    lexer::Token xName(lexer::TokenType::IDENTIFIER, "x", "", 1);
-    auto xInit = std::make_unique<parser::VarStmt>(xName, std::make_unique<parser::Literal>(0.0));
-
-    std::unique_ptr<parser::Expr> condition = std::make_unique<parser::Binary>(
-        std::make_unique<parser::Variable>(xName),
-        lexer::Token(lexer::TokenType::LESS, "<", "", 1),
-        std::make_unique<parser::Literal>(3.0));
-
-    auto loopBody = std::make_unique<parser::BlockStmt>(std::vector<parser::StmtPtr>{});
-    auto& loopStatements = loopBody->statements;
-    loopStatements.emplace_back(std::make_unique<parser::ExpressionStmt>(std::make_unique<parser::Assign>(
-        xName,
-        std::make_unique<parser::Binary>(
-            std::make_unique<parser::Variable>(xName),
-            lexer::Token(lexer::TokenType::PLUS, "+", "", 1),
-            std::make_unique<parser::Literal>(1.0)))));
-
-    auto whileStmt = std::make_unique<parser::WhileStmt>(std::move(condition), std::move(loopBody));
-    auto ifCond = std::make_unique<parser::Binary>(
-        std::make_unique<parser::Variable>(xName),
-        lexer::Token(lexer::TokenType::GREATER, ">", "", 1),
-        std::make_unique<parser::Literal>(2.0));
-    auto ifStmt = std::make_unique<parser::IfStmt>(
-        std::move(ifCond),
-        std::make_unique<parser::PrintStmt>(std::make_unique<parser::Literal>(42.0)),
-        std::make_unique<parser::PrintStmt>(std::make_unique<parser::Literal>(99.0)));
-
-    auto finalPrint = std::make_unique<parser::PrintStmt>(std::make_unique<parser::Variable>(xName));
-
-    std::vector<parser::StmtPtr> program;
-    program.push_back(std::move(xInit));
-    program.push_back(std::move(whileStmt));
-    program.push_back(std::move(ifStmt));
-    program.push_back(std::move(finalPrint));
-
-    auto chunk = compiler.compileProgram(program);
-    std::ostringstream output;
-    EXPECT_EQ(vm.interpret(chunk, output), bytecode::InterpretStatus::Ok);
-    EXPECT_EQ(output.str(), "42\n3\n");
+    EXPECT_FALSE(res.compileError);
+    EXPECT_EQ(res.status, bytecode::InterpretStatus::Ok);
+    EXPECT_EQ(res.out, "1\n");
 }
 
-TEST(BytecodeTest, PreservesBlockLocalShadowingAcrossNestedScopes) {
-    bytecode::Compiler compiler;
-    bytecode::VirtualMachine vm;
+TEST(BytecodeTest, NestedLocalScopesAndParamsDoNotCollide) {
+    auto res = runVmSource(
+        "fun compute(a) {"
+        "  var b = 10;"
+        "  {"
+        "    var c = 100;"
+        "    return a + b + c;"
+        "  }"
+        "}"
+        "print compute(2);"
+        "{"
+        "  var x = 1;"
+        "  {"
+        "    var y = 2;"
+        "    print x;"
+        "    print y;"
+        "  }"
+        "  print x;"
+        "}");
 
-    std::vector<parser::StmtPtr> program;
-    lexer::Token outerName(lexer::TokenType::IDENTIFIER, "value", "", 1);
-    program.push_back(std::make_unique<parser::VarStmt>(outerName, std::make_unique<parser::Literal>(1.0)));
-
-    std::vector<parser::StmtPtr> innerBlock;
-    innerBlock.push_back(std::make_unique<parser::VarStmt>(outerName, std::make_unique<parser::Literal>(2.0)));
-    innerBlock.push_back(std::make_unique<parser::PrintStmt>(std::make_unique<parser::Variable>(outerName)));
-    program.push_back(std::make_unique<parser::BlockStmt>(std::move(innerBlock)));
-    program.push_back(std::make_unique<parser::PrintStmt>(std::make_unique<parser::Variable>(outerName)));
-
-    auto chunk = compiler.compileProgram(program);
-    std::ostringstream output;
-    EXPECT_EQ(vm.interpret(chunk, output), bytecode::InterpretStatus::Ok);
-    EXPECT_EQ(output.str(), "2\n1\n");
+    EXPECT_FALSE(res.compileError);
+    EXPECT_EQ(res.status, bytecode::InterpretStatus::Ok);
+    EXPECT_EQ(res.out, "112\n1\n2\n1\n");
 }
 
-TEST(BytecodeTest, SupportsFunctionDeclarationAndInvocation) {
-    bytecode::Compiler compiler;
-    bytecode::VirtualMachine vm;
+TEST(BytecodeTest, SupportsNotEqualGreaterEqualAndLessEqual) {
+    auto res = runVmSource(
+        "print 1 != 2;"
+        "print 2 != 2;"
+        "print 2 >= 2;"
+        "print 1 >= 2;"
+        "print 2 <= 2;"
+        "print 3 <= 2;"
+        "var nan = 0 / 0;"
+        "print nan >= 0;"
+        "print nan <= 0;");
 
-    lexer::Token addName(lexer::TokenType::IDENTIFIER, "add", "", 1);
-    lexer::Token leftParam(lexer::TokenType::IDENTIFIER, "a", "", 1);
-    lexer::Token rightParam(lexer::TokenType::IDENTIFIER, "b", "", 1);
-    std::vector<lexer::Token> params{leftParam, rightParam};
+    EXPECT_FALSE(res.compileError);
+    EXPECT_EQ(res.status, bytecode::InterpretStatus::Ok);
+    EXPECT_EQ(res.out, "true\nfalse\ntrue\nfalse\ntrue\nfalse\nfalse\nfalse\n");
+}
 
-    std::vector<parser::StmtPtr> functionBody;
-    auto addExpression = std::make_unique<parser::Binary>(
-        std::make_unique<parser::Variable>(leftParam),
-        lexer::Token(lexer::TokenType::PLUS, "+", "", 1),
-        std::make_unique<parser::Variable>(rightParam));
-    functionBody.push_back(std::make_unique<parser::ReturnStmt>(
-        lexer::Token(lexer::TokenType::RETURN, "return", "", 1),
-        std::move(addExpression)));
+TEST(BytecodeTest, FunctionMutatesSharedGlobals) {
+    auto res = runVmSource(
+        "var count = 0;"
+        "fun inc() { count = count + 1; }"
+        "inc();"
+        "inc();"
+        "print count;");
 
-    std::vector<parser::StmtPtr> program;
-    program.push_back(std::make_unique<parser::FunctionStmt>(addName, params, std::move(functionBody)));
+    EXPECT_FALSE(res.compileError);
+    EXPECT_EQ(res.status, bytecode::InterpretStatus::Ok);
+    EXPECT_EQ(res.out, "2\n");
+}
 
-    lexer::Token callParen(lexer::TokenType::RIGHT_PARENTH, ")", "", 1);
-    std::vector<parser::ExprPtr> callArgs;
-    callArgs.push_back(std::make_unique<parser::Literal>(2.0));
-    callArgs.push_back(std::make_unique<parser::Literal>(3.0));
-    program.push_back(std::make_unique<parser::PrintStmt>(std::make_unique<parser::Call>(
-        std::make_unique<parser::Variable>(addName),
-        callParen,
-        std::move(callArgs))));
+TEST(BytecodeTest, EnforcesArityAndPropagatesNestedRuntimeError) {
+    auto arity = runVmSource("fun add(a, b) { return a + b; } print add(1);");
+    EXPECT_FALSE(arity.compileError);
+    EXPECT_EQ(arity.status, bytecode::InterpretStatus::RuntimeError);
+    EXPECT_NE(arity.err.find("Expected 2 arguments but got 1."), std::string::npos);
 
-    auto chunk = compiler.compileProgram(program);
-    std::ostringstream output;
-    EXPECT_EQ(vm.interpret(chunk, output), bytecode::InterpretStatus::Ok);
-    EXPECT_EQ(output.str(), "5\n");
+    auto nested = runVmSource("fun boom() { return 1 + \"x\"; } print boom();");
+    EXPECT_FALSE(nested.compileError);
+    EXPECT_EQ(nested.status, bytecode::InterpretStatus::RuntimeError);
+    EXPECT_NE(nested.err.find("Operands must be two numbers or two strings."), std::string::npos);
+}
+
+TEST(BytecodeTest, ReportsCompileErrorForUnsupportedFeatures) {
+    EXPECT_TRUE(runVmSource("print true and false;").compileError);
+    EXPECT_TRUE(runVmSource("class A {}").compileError);
+    EXPECT_TRUE(runVmSource("return 1;").compileError);
+    EXPECT_TRUE(runVmSource("{ fun local() {} }").compileError);
+}
+
+TEST(BytecodeTest, HandlesJumpsBeyond255Bytes) {
+    std::string source = "var sum = 0; var i = 0; while (i < 2) {";
+    for (int k = 0; k < 70; ++k) {
+        source += "sum = sum + 1;";
+    }
+    source += "i = i + 1; } print sum;";
+
+    auto res = runVmSource(source);
+    EXPECT_FALSE(res.compileError);
+    EXPECT_EQ(res.status, bytecode::InterpretStatus::Ok);
+    EXPECT_EQ(res.out, "140\n");
+}
+
+TEST(BytecodeTest, FunctionEqualityUsesIdentityAndFloatFormattingMatchesInterpreter) {
+    auto res = runVmSource(
+        "fun a() {}"
+        "var b = a;"
+        "print a == b;"
+        "print 1.5;"
+        "print 10.0;"
+        "print 120000000000000000000;"
+        "print 0.00000000012;");
+
+    EXPECT_FALSE(res.compileError);
+    EXPECT_EQ(res.status, bytecode::InterpretStatus::Ok);
+    EXPECT_EQ(res.out, "true\n1.5\n10\n1.2e+20\n1.2e-10\n");
 }
