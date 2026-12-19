@@ -3,7 +3,12 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${ROOT_DIR}/build_fresh"
-BIN="${BUILD_DIR}/litecode"
+
+if [[ $# -ge 1 ]]; then
+  BIN="$1"
+else
+  BIN="${BUILD_DIR}/litecode"
+fi
 
 pass() {
   echo "[pass] $1"
@@ -32,9 +37,16 @@ assert_not_contains() {
   fi
 }
 
-echo "[info] configuring and building..."
-cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" >/dev/null
-cmake --build "${BUILD_DIR}" -j >/dev/null
+if [[ $# -eq 0 ]]; then
+  echo "[info] configuring and building..."
+  cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" >/dev/null
+  cmake --build "${BUILD_DIR}" -j >/dev/null
+else
+  if [[ ! -x "${BIN}" ]]; then
+    fail "provided binary is not executable: ${BIN}"
+  fi
+  echo "[info] using provided binary: ${BIN}"
+fi
 
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "${tmpdir}"' EXIT
