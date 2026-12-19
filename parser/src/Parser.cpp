@@ -1,5 +1,6 @@
 #include "Parser.hpp"
 #include "HostConfig.hpp"
+#include <stdexcept>
 #include <iostream>
 #include <utility>
 
@@ -466,7 +467,13 @@ ExprPtr Parser::primary() {
     }
 
     if (match({lexer::TokenType::NUMBER})) {
-        return std::make_unique<Literal>(std::stod(previous().getLiteral()));
+        try {
+            return std::make_unique<Literal>(std::stod(previous().getLiteral()));
+        } catch (const std::out_of_range&) {
+            throw error(previous(), "Number literal is out of range.");
+        } catch (const std::invalid_argument&) {
+            throw error(previous(), "Invalid number literal.");
+        }
     }
 
     if (match({lexer::TokenType::STRING})) {

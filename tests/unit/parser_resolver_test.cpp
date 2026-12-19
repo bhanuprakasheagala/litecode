@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <iostream>
 #include <memory>
+#include <sstream>
 #include <vector>
 #include "ErrorReporter.hpp"
 #include "Interpreter.hpp"
@@ -86,4 +88,56 @@ TEST(ParserResolverTest, ResolverAllowsSuperInsideSubclass) {
     resolver::Resolver resolver(interpreter);
     resolver.resolve(statements);
     EXPECT_FALSE(resolver.hadError());
+}
+
+TEST(ParserResolverTest, RejectsOverflowingNumberLiteralAsParseError) {
+    bool parseError = false;
+    const std::string hugeNumber(400, '9');
+    std::ostringstream errBuf;
+    auto* oldErr = std::cerr.rdbuf(errBuf.rdbuf());
+    auto statements = parseProgram("print " + hugeNumber + ";", &parseError);
+    std::cerr.rdbuf(oldErr);
+
+    EXPECT_TRUE(parseError);
+    EXPECT_TRUE(statements.empty());
+    EXPECT_NE(errBuf.str().find("Number literal is out of range."), std::string::npos);
+}
+
+TEST(ParserResolverTest, ResolverRejectsDuplicateLocalSelfInitAndInvalidClassContext) {
+    {
+        bool parseError = false;
+        auto stmts = parseProgram("{ var a = 1; var a = 2; }", &parseError);
+        ASSERT_FALSE(parseError);
+        interpreter::Interpreter interpreter;
+        resolver::Resolver resolver(interpreter);
+        resolver.resolve(stmts);
+        EXPECT_TRUE(resolver.hadError());
+    }
+    {
+        bool parseError = false;
+        auto stmts = parseProgram("{ var a = a; }", &parseError);
+        ASSERT_FALSE(parseError);
+        interpreter::Interpreter interpreter;
+        resolver::Resolver resolver(interpreter);
+        resolver.resolve(stmts);
+        EXPECT_TRUE(resolver.hadError());
+    }
+    {
+        bool parseError = false;
+        auto stmts = parseProgram("class Oops < Oops {}", &parseError);
+        ASSERT_FALSE(parseError);
+        interpreter::Interpreter interpreter;
+        resolver::Resolver resolver(interpreter);
+        resolver.resolve(stmts);
+        EXPECT_TRUE(resolver.hadError());
+    }
+    {
+        bool parseError = false;
+        auto stmts = parseProgram("class C { init() { return 1; } }", &parseError);
+        ASSERT_FALSE(parseError);
+        interpreter::Interpreter interpreter;
+        resolver::Resolver resolver(interpreter);
+        resolver.resolve(stmts);
+        EXPECT_TRUE(resolver.hadError());
+    }
 }
