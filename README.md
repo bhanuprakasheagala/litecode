@@ -2,7 +2,7 @@
 
 Litecode is a from-scratch interpreter project inspired by [Crafting Interpreters](https://craftinginterpreters.com/) by Robert Nystrom.
 
-Current implementation is a **C++17 tree-walk interpreter** with scanner, parser, resolver, and runtime fully connected. The long-term goal is to continue into a **C-based bytecode VM path**.
+The primary implementation is a **C++17 tree-walk interpreter** with scanner, parser, resolver, and runtime fully connected. The repository also includes an experimental **C++ bytecode VM path**.
 
 This root README is the **high-level guide** for the entire project.
 Detailed deep-dives are split into per-module READMEs.
@@ -41,6 +41,7 @@ Module-specific deep dives are still available in the per-module READMEs for sou
 - [Parser + AST Deep Dive](parser/README.md)
 - [Resolver Deep Dive](resolver/README.md)
 - [Interpreter Runtime Deep Dive](interpreter/README.md)
+- [Bytecode VM Guide](bytecode/README.md)
 
 ---
 
@@ -55,6 +56,8 @@ flowchart TD
   E --> F["Resolver (scope binding)"]
   F --> G["Interpreter (tree-walk runtime)"]
   G --> H["stdout / stderr / exit code"]
+  E --> I["Bytecode compiler (--vm)"] --> J["Chunk + VM"]
+  J --> H
 ```
 
 Core execution order in `main.cpp`:
@@ -115,7 +118,7 @@ Use the project wrapper script to avoid repeating the configure/build/test steps
 
 The standard build writes to `build`, and the sanitizer build writes to `build-asan` in a separate directory so address-sanitizer artifacts do not mix with the normal build.
 
-`./scripts/build.sh leak` is an optional, tool-dependent memory check. On Linux it prefers `valgrind`; on macOS it prefers the native `leaks` tool. These are advisory diagnostics rather than a required product gate, and on this codebase they may report reference cycles in the runtime object graph rather than outright leaks. For routine development, the recommended cross-platform option is still the ASan build: `./scripts/build.sh asan test`.
+`./scripts/build.sh leak` is an optional, tool-dependent memory check. On Linux it prefers `valgrind`; on macOS it prefers the native `leaks` tool. These are advisory diagnostics rather than a required product gate. Interpreter cleanup breaks cycles that pass through tracked environments, but a direct instance self-reference can still form a `shared_ptr` cycle. For routine development, the recommended cross-platform option is still the ASan build: `./scripts/build.sh asan test`.
 
 You can also use the equivalent CMake presets directly:
 
@@ -135,6 +138,13 @@ Use a `.lox` source file when you want to execute a complete program in one shot
 ```
 
 This is the recommended way to run finished programs and is the default product workflow for file-based validation.
+
+The experimental bytecode backend can be selected for supported programs with
+`--vm` (or its `--bytecode` alias):
+
+```bash
+./build/litecode --vm path/to/file.lox
+```
 
 ### Run the REPL
 
@@ -214,6 +224,28 @@ also work in the REPL, where they print output for each input batch. Debug
 output goes to standard output alongside the program's output; it does not
 change the program's behavior.
 
+## Runtime and REPL Options
+
+Parser, resolver, and tree-walk runtime diagnostics use the legacy format by
+default. Select structured output with `--diagnostics=structured` or
+`LITECODE_STRUCTURED_DIAGNOSTICS=1`; `--diagnostics=legacy` explicitly overrides
+the environment setting. Scanner and bytecode compiler/VM diagnostics retain
+their own formats.
+
+The tree-walk REPL can reset after a number of successful input batches:
+
+```bash
+./build/litecode --repl-auto-reset=100
+# Or use LITECODE_REPL_AUTO_RESET_EVERY=100
+```
+
+Function and class declaration batches are retained so their AST declarations
+remain alive while callables can refer to them. The retained-batch limit
+defaults to 32 and is capped at 256; configure it with
+`--repl-max-batches=N` or `LITECODE_REPL_MAX_BATCHES=N`. When the limit is
+reached, the REPL resets before retaining the next declaration batch. Batches
+without function or class declarations are not retained.
+
 ---
 
 ## Testing and Validation
@@ -239,6 +271,8 @@ Detailed test documentation: [Testing and Validation](docs/6-testing-validation.
 - `64`: command usage error
 - `65`: language error (lex/parse/resolve/runtime)
 - `66`: file input error (for example missing script)
+- `70`: unexpected exception while processing a script
+- `1`: unexpected top-level host exception
 
 ---
 
@@ -256,8 +290,8 @@ Progress details: [docs/7-roadmap-status.md](docs/7-roadmap-status.md)
 
 ## Known Tradeoffs
 
-- REPL keeps AST batches alive for safe function/class pointer lifetimes; long sessions can grow memory.
-- No garbage collector yet (smart pointers currently handle ownership).
+- REPL retains AST batches containing function/class declarations; the retained-batch limit periodically resets the session, though a single large batch can still use substantial memory.
+- No tracing garbage collector; cleanup breaks cycles that pass through tracked environments, but direct instance self-references can still form `shared_ptr` cycles.
 - Internal naming has a few intentional differences (for example `NILL`, `LEFT_PARENTH`) but is consistent.
 
 ---
