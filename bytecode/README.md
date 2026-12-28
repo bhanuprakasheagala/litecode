@@ -70,7 +70,8 @@ performance-tuned alternative.
 The compiler and VM currently support a bootstrap subset:
 
 - nil, boolean, number, and string literals;
-- arithmetic, selected comparisons, equality, and unary operators;
+- arithmetic, comparisons (`<`, `<=`, `>`, `>=`), equality (`==`, `!=`), and
+  unary operators;
 - global variables, assignments, and block-local slots;
 - `if`, `while`, and the `for` form after parser desugaring;
 - basic function declarations, calls, and returns.
@@ -80,6 +81,9 @@ inheritance, `this`, `super`, or closure capture. Some opcode values are reserve
 for future work; those enum entries do not imply working feature support. The VM
 also has no bytecode verifier, so it assumes chunks came from the current
 compiler.
+
+Compiler and VM errors use backend-specific messages rather than the
+tree-walk diagnostic format.
 
 ## How to read the implementation
 
