@@ -190,14 +190,31 @@ Global environment includes native `clock()`:
 - error message
 - `[line X]`
 
+Parser, resolver, and tree-walk runtime diagnostics use the legacy format by
+default. `--diagnostics=structured` (or
+`LITECODE_STRUCTURED_DIAGNOSTICS=1`) selects structured output; an explicit
+`--diagnostics=legacy` overrides the environment setting. Scanner diagnostics
+use a separate format.
+
 At top-level run pipeline, runtime failures are treated as language errors (`65`) in file mode.
 
 ---
 
 ## 12) REPL Persistence Note
 
-Top-level driver keeps interpreter instance and AST batches across prompt entries.
-This enables persistent definitions in REPL but can increase memory usage over very long sessions.
+The top-level driver keeps interpreter state across prompt entries. It retains
+AST batches containing function or class declarations so callable metadata
+remains valid; declaration-free batches are not retained. The retained-batch
+limit defaults to 32 and is capped at 256, configurable with
+`--repl-max-batches=N` or `LITECODE_REPL_MAX_BATCHES=N`. At the limit, the
+session resets before the next declaration-bearing batch. Successful-batch
+auto-reset is also available with `--repl-auto-reset=N` or
+`LITECODE_REPL_AUTO_RESET_EVERY=N`.
+
+On reset and interpreter destruction, tracked runtime environments are cleared
+to break cycles that pass through environments, including bound-method and
+closure cycles. Direct instance self-references stored in fields do not pass
+through an environment and can still form `shared_ptr` cycles.
 
 ---
 
@@ -213,6 +230,6 @@ This enables persistent definitions in REPL but can increase memory usage over v
 ## 14) Extension Ideas
 
 - richer native library (string/math/list helpers)
-- structured runtime diagnostics with stack trace formatting
+- stack-trace formatting for structured runtime diagnostics
 - configurable numeric formatting
 - optional bytecode backend transition adapter layer
