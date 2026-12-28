@@ -1,6 +1,9 @@
 # Runtime and Execution Flow
 
-This document follows the path from source text to runtime behavior. It is the best place to understand how the interpreter actually executes code once parsing and resolution are done.
+This document follows the default tree-walk path from source text to runtime
+behavior. The experimental bytecode backend shares scanning, parsing, and AST
+construction, then compiles the AST without running the resolver; see
+[the bytecode guide](../bytecode/README.md).
 
 ## Execution sequence
 
@@ -112,11 +115,17 @@ This is how the language supports object behavior, inheritance, and `this` resol
 
 ## Error handling model
 
-Runtime errors are surfaced as structured errors and translated into the project’s process exit model.
+Runtime errors are reported to `stderr` and translated into the project’s
+process exit model. Parser, resolver, and tree-walk runtime diagnostics use the
+legacy format by default; `--diagnostics=structured` or
+`LITECODE_STRUCTURED_DIAGNOSTICS=1` selects structured output. An explicit
+`--diagnostics=legacy` overrides the environment setting.
 
 - language errors use exit code `65`
 - file IO errors use exit code `66`
 - this matches the CLI and test expectations
+
+Scanner and bytecode compiler/VM diagnostics use their own formats.
 
 ## Value model and evaluation
 

@@ -101,6 +101,18 @@ Common REPL commands:
 - `.reset`
 - `.quit`
 
+The tree-walk REPL can automatically reset after a number of successful input
+batches with `--repl-auto-reset=N` or `LITECODE_REPL_AUTO_RESET_EVERY=N`.
+Declaration batches are retained for function and class lifetimes, up to a
+default limit of 32 batches (maximum 256). Set the limit with
+`--repl-max-batches=N` or `LITECODE_REPL_MAX_BATCHES=N`; reaching it resets the
+session before the next declaration-bearing batch.
+
+For parser, resolver, and tree-walk runtime diagnostics, the legacy format is
+the default. Use `--diagnostics=structured` or
+`LITECODE_STRUCTURED_DIAGNOSTICS=1` to select structured output;
+`--diagnostics=legacy` explicitly selects the legacy format.
+
 ## Debug controls
 
 ```bash

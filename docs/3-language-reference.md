@@ -118,14 +118,18 @@ Classes support:
 
 ## Error model
 
-The language follows a readable diagnostic model:
+The language reports diagnostics for:
 
 - lexing errors
 - parser errors
 - resolver errors
 - runtime errors
 
-Each error path maps to a specific shell exit code and stderr message.
+These language errors use exit code `65` in file mode. The CLI also uses `64`
+for usage errors and `66` for file input errors. Parser, resolver, and
+tree-walk runtime diagnostics default to the legacy format; structured output
+can be selected with `--diagnostics=structured` or
+`LITECODE_STRUCTURED_DIAGNOSTICS=1`. Scanner diagnostics use their own format.
 
 ## Learning note
 
