@@ -25,6 +25,9 @@ Responsibilities:
 - skip irrelevant text (spaces/comments),
 - report lexing errors with line numbers.
 
+Line comments begin with `//` and continue to the end of the line; a single `/`
+is the division token.
+
 ---
 
 ## 2) Files in This Module
@@ -172,6 +175,7 @@ END_OF_FILE
 Debug token dump can be enabled from root executable:
 
 ```bash
+./build/litecode --dump-tokens sample.lox
 LITECODE_DUMP_TOKENS=1 ./build/litecode sample.lox
 ```
 
