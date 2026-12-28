@@ -129,6 +129,7 @@ Common parse diagnostics include:
 - missing `)` / `}`
 - invalid assignment target
 - too many arguments/parameters
+- numeric literals outside the representable `double` range
 
 If parse errors occur, the driver marks language error state and stops before resolver/interpreter phases.
 
